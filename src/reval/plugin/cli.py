@@ -2,7 +2,7 @@
 
   reval apply <workspace> [--since GIT-REF] [--tests CMD | --no-tests] [--python X.Y] [--dry-run] [--json]
   reval hook codex|claude-code [--since GIT-REF] [--tests CMD | --no-tests] [--python X.Y]
-  reval hook --print-config codex|claude-code [the options the hook is to run with]
+  reval hook --print-config codex|claude-code [--every-turn] [the options the hook is to run with]
 
 `apply` refactors the main Python files of the directory, compares the workspace's own tests on the version before
 and the version after, and writes the result into the directory only if its cost is lower and no test gives a
@@ -10,8 +10,10 @@ different result (reval.core.pipeline). It prints the cost before and after, the
 compared, and whether the result was committed. Its exit status is 0 whether or not anything changed; only an error
 makes it non-zero.
 
-`hook` is `apply` on the directory that a harness's session-end payload names (reval.plugin.hooks). A hook never
-fails its harness: it reports on stderr, also an error, and its exit status is 0.
+`hook` is `apply` on the directory that a harness's hook payload names (reval.plugin.hooks): Claude Code's at the end
+of a session, or of every turn when configured with --every-turn; Codex's at the end of every turn, the one event it
+has. Any other harness calls `reval apply "$WORKSPACE"` after its process exits. A hook never fails its harness: it
+reports on stderr, also an error, and its exit status is 0.
 """
 
 from __future__ import annotations
@@ -147,13 +149,30 @@ def parser() -> argparse.ArgumentParser:
     a.add_argument("workspace", type=Path)
     a.add_argument("--dry-run", action="store_true", help="write nothing; print the diff")
     a.add_argument("--json", action="store_true", help="print the report as JSON")
-    h = commands.add_parser("hook", parents=[options], help="apply ReVal as a harness's session-end hook")
+    h = commands.add_parser(
+        "hook",
+        parents=[options],
+        help="apply ReVal as a harness's session-end hook",
+        description="Applies ReVal to the directory that a harness's hook payload names: Claude Code's SessionEnd or "
+        'Stop input on stdin, or Codex\'s notify argument. Any other harness: call `reval apply "$WORKSPACE"` after '
+        "the harness process exits, which is the between-session placement the method assumes.",
+    )
     h.add_argument("harness", choices=hooks.HARNESSES)
     h.add_argument("payload", nargs="?", help="Codex's notify argument (Claude Code's payload is read from stdin)")
     h.add_argument(
         "--print-config",
         action="store_true",
-        help="print the harness configuration that installs the hook with the given options, and do nothing else",
+        help="print the harness configuration that installs the hook with the given options, and do nothing else. "
+        "Claude Code: the SessionEnd event, whose hooks get at most 60 seconds, so the hook runs with --no-tests "
+        "(a result is committed without the regression test check) unless --tests is given. Codex: notify, which "
+        "runs at the end of every turn",
+    )
+    h.add_argument(
+        "--every-turn",
+        action="store_true",
+        help="with --print-config claude-code: configure the Stop event instead, which runs the hook, with the "
+        "tests, at the end of every turn: files then change under the session's live context, and the user is "
+        "shown a message",
     )
     return top
 
@@ -164,7 +183,8 @@ def run(argv: list[str]) -> None:
         report = apply(args.workspace, args.since, args.tests, args.python, args.dry_run)
         print(json.dumps(report, indent=2) if args.json else render(report))
     elif args.print_config:
-        print(hooks.config(args.harness, [sys.executable, "-m", "reval", *(a for a in argv if a != "--print-config")]))
+        command = [sys.executable, "-m", "reval", *(a for a in argv if a not in ("--print-config", "--every-turn"))]
+        print(hooks.config(args.harness, command, args.tests, args.every_turn))
     else:
         root = hooks.directory(args.harness, args.payload if args.harness == "codex" else sys.stdin.read())
         if root is None:
