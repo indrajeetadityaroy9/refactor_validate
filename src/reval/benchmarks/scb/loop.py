@@ -1,7 +1,7 @@
-"""The configurations of a run (RUNS) on SlopCodeBench's problems: one trajectory per (problem, seed, configuration),
+"""The configurations of a registered run (cfg scb.runs) on SlopCodeBench's problems: one trajectory per (problem, seed, configuration),
 under the run's harness (reval.harness).
 
-  python -m reval.benchmarks.scb.loop <run> --out <dir>            (run: a key of RUNS)
+  python -m reval.benchmarks.scb.loop <run> --out <dir>            (run: a key of cfg scb.runs)
   python -m reval.benchmarks.scb.loop <run> --out <dir> --retry    (attempt failed sessions again: cell)
   python -m reval.benchmarks.scb.loop <run> --out <dir> --score
 
@@ -30,7 +30,7 @@ snapshot are appended once evaluated). A failure raises after all trajectories h
 again resumes in place from the records.
 
 Scoring (--score, Loop.score) writes <out>/rows.jsonl, one row per trajectory (Loop.row): SlopCodeBench's own
-checkpoint records over its depth (scb_reports, laid out at <configuration>/scb_t<depth>), per checkpoint its tokens,
+checkpoint records over its depth (Loop.reports, laid out at <configuration>/scb_t<depth>), per checkpoint its tokens,
 seconds and hidden tests by outcome and, for ReVal's configurations, the same for the snapshots before and the cost by
 item, as reval.evaluate reads them. It raises while a trajectory is incomplete.
 
@@ -55,7 +55,7 @@ import shutil
 import sys
 import time
 import traceback
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -70,34 +70,40 @@ from slop_code.execution.snapshot import create_diff_from_directories
 from reval import baselines
 from reval.benchmarks import containers
 from reval.benchmarks.scb import runs
-from reval.config import append, cached, cfg, last, once, test_sets
+from reval.config import append, cached, cfg, last, once, split
 from reval.core import analyser, pipeline, regression
 from reval.core.scope import source, transformable
 from reval.harness import base, observe
 
 # On SlopCodeBench ReVal follows just_solve, anti_slop and mitl_c.
 CONFIGURATIONS = (*baselines.BASELINES, "reval", "reval_anti_slop", "reval_mitl_c")
-# The registered runs: the problem set (a key of config.test_sets, or the problems themselves), the harness, the seeds,
-# the configurations and the cap on checkpoints (None: every checkpoint). primary and sensitivity are the two halves of
-# the test problems; dev is the first 3 checkpoints of six development problems.
-RUNS = {
-    "primary": ("primary", "mini", (1,), CONFIGURATIONS, None),
-    "sensitivity": ("sensitivity", "mini", (1,), CONFIGURATIONS, None),
-    "dev": (
-        (
-            "circuit_eval",
-            "code_search",
-            "dag_execution",
-            "dynamic_config_service_api",
-            "eve_industry",
-            "eve_jump_planner",
-        ),
-        "mini",
-        (0,),
-        CONFIGURATIONS,
-        3,
-    ),
-}
+
+
+@dataclasses.dataclass(frozen=True)
+class Run:
+    """A registered run (cfg scb.runs): its problems, the seed label of its trajectories and the cap on the checkpoints
+    of a trajectory (None: every checkpoint)."""
+
+    problems: list[str]
+    seed: int
+    cap: int | None
+
+
+def registered(name: str) -> Run:
+    """The run registered under name in cfg scb.runs."""
+    r = cfg()["scb"]["runs"][name]
+    return Run(split(r["split"], r["inspected"]), r["seed"], r["checkpoints"])
+
+
+@dataclasses.dataclass(frozen=True)
+class Committed:
+    """A committed checkpoint of a trajectory: its checkpoint dir, its tokens, its seconds, and its row of steps.jsonl
+    (None for a baseline)."""
+
+    dir: Path
+    tokens: dict[str, int]
+    secs: float
+    step: dict | None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -154,7 +160,8 @@ def cell(faults: Path, t: int, log: Path, stage: Path, retry: bool) -> Iterator[
     attempted again only when retry is set, and otherwise raises with the recorded error. Whether to retry is a
     person's decision after reading that error: a fault of the model endpoint (an error status, a connection that
     broke off) is a reason to; timeouts, crashes, out-of-memory kills and refusals of the model end a session normally
-    and are outcomes, which are committed and never reach this point."""
+    and are outcomes, which are committed and never reach this point. Recording the fault here is that rule: a cell
+    whose session failed is never scored."""
     prior = [r for r in map(json.loads, faults.read_text().splitlines()) if r["t"] == t] if faults.exists() else []
     if prior and not retry:
         raise RuntimeError(
@@ -188,33 +195,17 @@ def run_all(fn: Callable, items: Iterable, workers: int) -> list:
     return [f.result() for f in futures]
 
 
-def scb_reports(cells: list[tuple[Path, Path | None]], p: str, sub: Path) -> list[dict]:
-    """SlopCodeBench's own checkpoint records (create_problem_reports) of the checkpoint dirs 1..n, each given with
-    the snapshot its session started from (None: the empty workspace), laid out at `sub` as SlopCodeBench's runner
-    lays out a problem. Each diff.json is computed from that start, because SlopCodeBench diffs a checkpoint against
-    the workspace its session started from."""
-    d, pc = sub / p, runs.problem_config(p)
-    shutil.rmtree(d, ignore_errors=True)
-    d.mkdir(parents=True)
-    (d / common.PROBLEM_CONFIG_NAME).write_text(
-        yaml.dump(common.serialize_path_dict(pc.model_dump(mode="json")), indent=2, sort_keys=True)
-    )
-    for k, (c, start) in enumerate(cells, 1):
-        m = d / f"checkpoint_{k}"
-        m.mkdir()
-        for e in c.iterdir():
-            if e.name != common.DIFF_FILENAME:
-                (m / e.name).symlink_to(e.resolve())
-        (m / common.DIFF_FILENAME).write_text(
-            create_diff_from_directories(from_dir=start, to_dir=runs.snapshot(c)).model_dump_json(indent=2)
-        )
-    states = {f"checkpoint_{k}": CheckpointState.RAN for k in range(1, len(cells) + 1)}
-    (d / common.RUN_INFO_FILENAME).write_text(yaml.safe_dump({"summary": {"checkpoints": states}}))
-    return create_problem_reports(d, pc)[0]
+def schedule(seed: int, problems: Sequence[str], configurations: Sequence[str]) -> list[tuple[str, list[str]]]:
+    """The schedule of a run under the seed of its protocol: its blocks (one per problem) in their start order, each
+    with the start order of its configurations. Every random choice of a run is made here, from that seed."""
+    rng = random.Random(seed)
+    blocks = list(problems)
+    rng.shuffle(blocks)
+    return [(p, rng.sample(configurations, len(configurations))) for p in blocks]
 
 
 def chained(chain: list[Path]) -> list[tuple[Path, Path | None]]:
-    """The cells of a chain of committed checkpoint dirs: each with the snapshot of the previous one (scb_reports)."""
+    """The cells of a chain of committed checkpoint dirs: each with the snapshot of the previous one (Loop.reports)."""
     return [(c, runs.snapshot(chain[k - 1]) if k else None) for k, c in enumerate(chain)]
 
 
@@ -234,11 +225,20 @@ def tests(c: Path) -> dict[str, list[list]]:
     not passed, as SlopCodeBench's pass counts read them), each [checkpoint k, test name]. A test is named by the
     checkpoint whose specification it belongs to, under the Regression group of every later checkpoint."""
     ev = json.loads((c / EVALUATION_FILENAME).read_text())
-    name = lambda g, n: [int(g.split("-")[0].removeprefix("checkpoint_")), n]
+
+    def name(group: str, test: str) -> list:
+        return [int(group.split("-")[0].removeprefix("checkpoint_")), test]
+
     return {
         "passed": sorted(name(g, n) for g, v in ev["tests"].items() for n in v["passed"]),
         "failed": sorted(name(g, n) for g, v in ev["tests"].items() for n in v["failed"] + v["skipped"]),
     }
+
+
+def hidden(c: Path) -> dict[str, dict]:
+    """The hidden-test pass and total counts of an evaluated checkpoint dir, as a row of steps.jsonl holds them."""
+    ev = json.loads((c / EVALUATION_FILENAME).read_text())
+    return {"pass": ev["pass_counts"], "total": ev["total_counts"]}
 
 
 def calls(files: dict[str, str]) -> set[tuple[str, str, str]]:
@@ -291,12 +291,12 @@ def spent(r: dict) -> dict:
 
 
 class Loop:
-    """A registered run on SlopCodeBench. What belongs to the benchmark is in T, ready, interface, session, evaluate
-    and reports: the loop of another benchmark overrides those."""
+    """A run on SlopCodeBench under the harness of the evaluation (cfg harness). What belongs to the benchmark is in T,
+    ready, interface, session, evaluate and reports: the loop of another benchmark overrides those."""
 
-    def __init__(self, out: Path, harness: str, cap: int | None, retry: bool = False):
+    def __init__(self, out: Path, cap: int | None, retry: bool = False) -> None:
         runs.pinned()
-        self.out, self.harness, self.cap, self.retry = out, harness, cap, retry
+        self.out, self.harness, self.cap, self.retry = out, cfg()["harness"], cap, retry
 
     def ready(self) -> None:
         """Builds the benchmark's sandbox image, before any trajectory starts."""
@@ -328,8 +328,28 @@ class Loop:
         runs.evaluate(p, t, c)
 
     def reports(self, cells: list[tuple[Path, Path | None]], p: str, sub: Path) -> list[dict]:
-        """The benchmark's own checkpoint records of the cells of a chain (scb_reports)."""
-        return scb_reports(cells, p, sub)
+        """SlopCodeBench's own checkpoint records (create_problem_reports) of the checkpoint dirs 1..n, each given
+        with the snapshot its session started from (None: the empty workspace), laid out at `sub` as SlopCodeBench's
+        runner lays out a problem. Each diff.json is computed from that start, because SlopCodeBench diffs a
+        checkpoint against the workspace its session started from."""
+        d, pc = sub / p, runs.problem_config(p)
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir(parents=True)
+        (d / common.PROBLEM_CONFIG_NAME).write_text(
+            yaml.dump(common.serialize_path_dict(pc.model_dump(mode="json")), indent=2, sort_keys=True)
+        )
+        for k, (c, start) in enumerate(cells, 1):
+            m = d / f"checkpoint_{k}"
+            m.mkdir()
+            for e in c.iterdir():
+                if e.name != common.DIFF_FILENAME:
+                    (m / e.name).symlink_to(e.resolve())
+            (m / common.DIFF_FILENAME).write_text(
+                create_diff_from_directories(from_dir=start, to_dir=runs.snapshot(c)).model_dump_json(indent=2)
+            )
+        states = {f"checkpoint_{k}": CheckpointState.RAN for k in range(1, len(cells) + 1)}
+        (d / common.RUN_INFO_FILENAME).write_text(yaml.safe_dump({"summary": {"checkpoints": states}}))
+        return create_problem_reports(d, pc)[0]
 
     def T(self, p: str) -> int:
         """The length of a trajectory: the checkpoints of problem p, at most the cap of the run."""
@@ -337,7 +357,8 @@ class Loop:
 
     def cache_key(self, p: str, seed: int, configuration: str) -> str:
         """The prompt-cache key of trajectory (p, seed, configuration) under the harness of this run, sent with every
-        model call of the trajectory: a hash of its name, within the 64 characters an endpoint allows."""
+        model call of the trajectory: a hash of its name, within the 64 characters an endpoint allows. The hashed
+        document is [name, null]: the form of the keys the evaluation sent."""
         trajectory = f"{p}.{self.harness}.s{seed}.{configuration}"
         return hashlib.sha1(json.dumps([trajectory, None]).encode()).hexdigest()
 
@@ -373,14 +394,11 @@ class Loop:
                         }
                         done[t]["spent"] = spent(done[t])
                         append(d / "steps.jsonl", done[t])
-                    hidden = {}
                     for k in ("b", "run"):
                         c = Path(done[t][k])
                         if not runs.finished(c):
                             self.evaluate(p, t, c)
-                        ev = json.loads((c / EVALUATION_FILENAME).read_text())
-                        hidden[k] = {"pass": ev["pass_counts"], "total": ev["total_counts"]}
-                    done[t] |= {"hidden": hidden["run"], "hidden_b": hidden["b"]}
+                    done[t] |= {"hidden": hidden(Path(done[t]["run"])), "hidden_b": hidden(Path(done[t]["b"]))}
                     append(d / "steps.jsonl", done[t])
             parent = Path(done[t]["run"])
 
@@ -403,45 +421,50 @@ class Loop:
     def block(self, p: str, seed: int, order: list[str]) -> None:
         """Runs one block: the trajectories of its configurations, started together in `order`. Records the start."""
         append(self.out / "schedule.jsonl", {"problem": p, "seed": seed, "arms": order, "start": time.time()})
-        run_all(
-            lambda a: (self.reval_trajectory if a in baselines.REVAL else self.baseline_trajectory)(p, seed, a),
-            order,
-            len(order),
-        )
 
-    def run(self, problems: list[str], seeds: list[int], configurations: list[str]) -> None:
-        """Runs every block (problem, seed) in the seeded order of protocol.json, `blocks` of them at once, the
-        configurations of each block in a seeded start order (run_all: after all have returned, the traceback of each
-        failure is printed and the first failure is raised)."""
+        def trajectory(configuration: str) -> None:
+            if configuration in baselines.REVAL:
+                self.reval_trajectory(p, seed, configuration)
+            else:
+                self.baseline_trajectory(p, seed, configuration)
+
+        run_all(trajectory, order, len(order))
+
+    def run(self, problems: list[str], seed: int, configurations: Sequence[str]) -> None:
+        """Runs the blocks (one per problem, its trajectories labelled s<seed>) in the seeded order of protocol.json,
+        `blocks` of them at once, the configurations of each block in a seeded start order (schedule; run_all: after
+        all have returned, the traceback of each failure is printed and the first failure is raised)."""
         protocol = json.loads((self.out / "protocol.json").read_text())
-        rng = random.Random(protocol["seed"])
-        blocks = [(p, s) for s in seeds for p in problems]
-        rng.shuffle(blocks)
-        orders = {b: rng.sample(configurations, len(configurations)) for b in blocks}
         self.ready()
-        run_all(lambda b: self.block(*b, orders[b]), blocks, protocol["blocks"])
+
+        def block(scheduled: tuple[str, list[str]]) -> None:
+            p, order = scheduled
+            self.block(p, seed, order)
+
+        run_all(block, schedule(protocol["seed"], problems, configurations), protocol["blocks"])
 
     # ---------- scoring ----------
 
-    def committed(self, p: str, seed: int, configuration: str) -> list[tuple[Path, dict, float, dict | None]]:
-        """Per committed checkpoint in order: (checkpoint dir, tokens, seconds, the row of steps.jsonl or None for a
-        baseline). The tokens are those of the session (for one of ReVal's configurations, of its baseline's session).
-        The seconds are, for a baseline, the recorded wall-clock time of its sessions; for one of ReVal's
-        configurations, those of the session, of the refactoring and of the regression test check."""
+    def committed(self, p: str, seed: int, configuration: str) -> list[Committed]:
+        """The committed checkpoints of a trajectory, in order. The tokens are those of the session (for one of
+        ReVal's configurations, of its baseline's session). The seconds are, for a baseline, the recorded wall-clock
+        time of its sessions; for one of ReVal's configurations, those of the session, of the refactoring and of the
+        regression test check."""
         d = self.out / p / f"s{seed}" / configuration
         if configuration in baselines.REVAL:
             done = last(d / "steps.jsonl", lambda r: r["t"])
             rows = [done[k] for k in itertools.takewhile(lambda k: k in done, itertools.count(1))]
             return [
-                (Path(r["run"]), r["spent"]["tokens"]["session"], sum(r["spent"]["secs"].values()), r) for r in rows
+                Committed(Path(r["run"]), r["spent"]["tokens"]["session"], sum(r["spent"]["secs"].values()), r)
+                for r in rows
             ]
         out = []
         for c in itertools.takewhile(runs.finished, (d / f"checkpoint_{k}" for k in range(1, self.T(p) + 1))):
             u = base.usage(c)
-            out.append((c, tokens(u), u["secs"], None))
+            out.append(Committed(c, tokens(u), u["secs"], None))
         return out
 
-    def row(self, p: str, s: int, a: str, x: list[tuple[Path, dict, float, dict | None]]) -> dict:
+    def row(self, p: str, s: int, a: str, x: list[Committed]) -> dict:
         """The row of one trajectory in rows.jsonl: SlopCodeBench's records over its depth and, per checkpoint, its
         tokens, its seconds, the seconds of those that its sessions waited to retry model calls ("backoff":
         base.backoff), its high-complexity mass and its hidden tests by outcome. For one of ReVal's configurations
@@ -449,7 +472,7 @@ class Loop:
         previously committed snapshot); under "work", ReVal's own work per checkpoint (the transformations
         committed, the seconds, the cost by item); and under "units", from the second checkpoint on, the reuse of
         the functions ReVal extracted (reuse)."""
-        d, chain = self.out / p / f"s{s}" / a, [y[0] for y in x]
+        d, chain = self.out / p / f"s{s}" / a, [y.dir for y in x]
         r = {
             "problem": p,
             "seed": s,
@@ -458,35 +481,39 @@ class Loop:
             "depth": len(x),
             "T_full": self.T(p),
             "scb": self.reports(chained(chain), p, d / f"scb_t{len(x)}"),
-            "tokens": [y[1] for y in x],
-            "secs": [y[2] for y in x],
+            "tokens": [y.tokens for y in x],
+            "secs": [y.secs for y in x],
             "mass": [mass(c) for c in chain],
             "tests": [tests(c) for c in chain],
             "dirs": [str(c) for c in chain],
         }
         if a not in baselines.REVAL:
             return r | {"backoff": [base.backoff(c) for c in chain]}
-        bs = [Path(y[3]["b"]) for y in x]
-        files = lambda c: analyser.program(runs.snapshot(c))
+        bs = [Path(y.step["b"]) for y in x]
+
+        def program(c: Path) -> dict[str, str]:
+            return analyser.program(runs.snapshot(c))
+
         return r | {
             "backoff": [base.backoff(b) for b in bs],
             "b": {
                 "scb": self.reports(
-                    [(b, cell[1]) for b, cell in zip(bs, chained(chain), strict=True)], p, d / f"scb_b{len(x)}"
+                    [(b, start) for b, (_, start) in zip(bs, chained(chain), strict=True)], p, d / f"scb_b{len(x)}"
                 ),
                 "mass": [mass(b) for b in bs],
                 "tests": [tests(b) for b in bs],
                 "dirs": [str(b) for b in bs],
             },
             "work": [
-                {"moves_kept": sum(y[3]["host"].values()), "secs": y[3]["secs"], "spent": y[3]["spent"]} for y in x
+                {"moves_kept": sum(y.step["host"].values()), "secs": y.step["secs"], "spent": y.step["spent"]}
+                for y in x
             ],
-            "units": [reuse(files(chain[k - 1]), files(bs[k - 1]), files(bs[k])) for k in range(1, len(x))],
+            "units": [reuse(program(chain[k - 1]), program(bs[k - 1]), program(bs[k])) for k in range(1, len(x))],
         }
 
-    def score(self, problems: list[str], seeds: list[int], configurations: tuple[str, ...]) -> None:
+    def score(self, problems: list[str], seed: int, configurations: Sequence[str]) -> None:
         """Writes rows.jsonl, one row per trajectory (row). Raises while any trajectory is short of its length."""
-        c = {(p, s, a): self.committed(p, s, a) for p, s in itertools.product(problems, seeds) for a in configurations}
+        c = {(p, seed, a): self.committed(p, seed, a) for p in problems for a in configurations}
         if bad := [f"{p}/s{s}/{a}" for (p, s, a), x in c.items() if len(x) != self.T(p)]:
             raise RuntimeError(f"trajectories short of their length, run them again to resume: {bad}")
         (self.out / "rows.jsonl").write_text("".join(json.dumps(self.row(*k, x)) + "\n" for k, x in c.items()))
@@ -498,7 +525,7 @@ if __name__ == "__main__":
         description="Run, or resume, the configurations of "
         "a registered run on SlopCodeBench; with --score, write its rows.jsonl.",
     )
-    ap.add_argument("run", choices=RUNS, help="the registered run")
+    ap.add_argument("run", choices=cfg()["scb"]["runs"], help="the registered run")
     ap.add_argument("--out", type=Path, required=True, help="the directory of the run, holding protocol.json")
     ap.add_argument(
         "--retry",
@@ -506,11 +533,10 @@ if __name__ == "__main__":
         help="attempt again the sessions whose last attempt failed (after reading the errors in their faults.jsonl)",
     )
     ap.add_argument("--score", action="store_true", help="write rows.jsonl from the completed trajectories")
-    x = ap.parse_args()
-    problems, harness, seeds, configurations, cap = RUNS[x.run]
-    problems = test_sets()[problems] if isinstance(problems, str) else list(problems)
-    loop = Loop(x.out, harness, cap, x.retry)
-    if x.score:
-        loop.score(problems, list(seeds), configurations)
+    a = ap.parse_args()
+    run = registered(a.run)
+    loop = Loop(a.out, run.cap, a.retry)
+    if a.score:
+        loop.score(run.problems, run.seed, CONFIGURATIONS)
     else:
-        loop.run(problems, list(seeds), list(configurations))
+        loop.run(run.problems, run.seed, CONFIGURATIONS)

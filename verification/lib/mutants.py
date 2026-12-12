@@ -29,165 +29,106 @@ at the extracted function or at its call site while `before` is kept; validator.
                   may have rebound).
 A mutant the validator accepts is a survivor.
 
-Seeded pairs (SEEDED, with those of seeds/extraction_pairs.py): a program before and after one extraction, written
-by hand. Each unsound pair prints different text before and after, and the validator must refuse it; each has a twin
-without the hazard that prints the same text, which the validator must accept, so the refusal is the hazard's. The
-pairs here: a delegation of a fragment that catches at its yield, a delegation under a handler and under a `finally`
-of its caller, an extraction under a function that reads its caller's frame, of a function that reads its own locals,
-of a fragment that passes a stacklevel, and in a program that enumerates its module's namespace (accepted under
-assumption A4)."""
+Seeded pairs (seeded; seeds/extraction_pairs.py): a program before and after one extraction, written by hand. Each
+unsound pair prints different text before and after, and the validator must refuse it; each has a twin without the
+hazard that prints the same text, which the validator must accept, so the refusal is the hazard's."""
 
 import ast
+import dataclasses
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 import extraction_pairs
+from snapshots import NONE, Files
 
 from reval.core import refactor, validator
+from reval.core.refactor import Transformation
 
 EQUIVALENT = "none_out"  # the operator whose mutants may behave as the original: accepted ones are no survivors
-Transformation = refactor.Transformation
-# (name, before, after, transformation, refused): before and after print different text iff refused
-SEEDED = [
-    (
-        "delegation of a fragment that catches at its yield",
-        'def gen(it, log):\n    for i in it:\n        try:\n            yield i\n        except GeneratorExit:\n            log.append("caught")\n        log.append(i)\n    return "done"\n\n\ndef main():\n    log = []\n    g = gen([1, 2], log)\n    out = []\n    try:\n        out.append(next(g))\n        g.close()\n        out += list(g)\n    except RuntimeError as e:\n        out.append(str(e))\n    print(out, log)\n\n\nmain()\n',
-        'def _gen_1(i, log):\n    try:\n        yield i\n    except GeneratorExit:\n        log.append("caught")\n    log.append(i)\n\n\ndef gen(it, log):\n    for i in it:\n        yield from _gen_1(i, log)\n    return "done"\n\n\ndef main():\n    log = []\n    g = gen([1, 2], log)\n    out = []\n    try:\n        out.append(next(g))\n        g.close()\n        out += list(g)\n    except RuntimeError as e:\n        out.append(str(e))\n    print(out, log)\n\n\nmain()\n',
-        Transformation("outline", "m.py", "gen", (3, 7), helper="_gen_1"),
-        True,
-    ),
-    (
-        "delegation of a fragment that does not",
-        'def gen(it, log):\n    for i in it:\n        yield i\n        log.append(i)\n    return "done"\n\n\ndef main():\n    log = []\n    g = gen([1, 2], log)\n    out = []\n    try:\n        out.append(next(g))\n        g.close()\n        out += list(g)\n    except RuntimeError as e:\n        out.append(str(e))\n    print(out, log)\n\n\nmain()\n',
-        'def _gen_1(i, log):\n    yield i\n    log.append(i)\n\n\ndef gen(it, log):\n    for i in it:\n        yield from _gen_1(i, log)\n    return "done"\n\n\ndef main():\n    log = []\n    g = gen([1, 2], log)\n    out = []\n    try:\n        out.append(next(g))\n        g.close()\n        out += list(g)\n    except RuntimeError as e:\n        out.append(str(e))\n    print(out, log)\n\n\nmain()\n',
-        Transformation("outline", "m.py", "gen", (3, 4), helper="_gen_1"),
-        False,
-    ),
-    (
-        "delegation under a handler of its caller",
-        'def gen(it, log):\n    try:\n        v = next(it)\n        yield v\n    except StopIteration:\n        log.append("empty")\n    return "done"\n\n\ndef main():\n    log = []\n    g = gen(iter([]), log)\n    out = []\n    try:\n        out.append(next(g))\n        g.close()\n        out += list(g)\n    except RuntimeError as e:\n        out.append(str(e))\n    print(out, log)\n\n\nmain()\n',
-        'def _gen_1(it):\n    v = next(it)\n    yield v\n\n\ndef gen(it, log):\n    try:\n        yield from _gen_1(it)\n    except StopIteration:\n        log.append("empty")\n    return "done"\n\n\ndef main():\n    log = []\n    g = gen(iter([]), log)\n    out = []\n    try:\n        out.append(next(g))\n        g.close()\n        out += list(g)\n    except RuntimeError as e:\n        out.append(str(e))\n    print(out, log)\n\n\nmain()\n',
-        Transformation("outline", "m.py", "gen", (3, 4), helper="_gen_1"),
-        True,
-    ),
-    (
-        "delegation under a finally of its caller",
-        "import sys\n\n\ndef gen(it, log):\n    try:\n        v = next(it)\n        yield v\n    finally:\n        log.append(type(sys.exc_info()[1]).__name__)\n\n\ndef main():\n    log = []\n    g = gen(iter([]), log)\n    out = []\n    try:\n        out.append(next(g))\n        g.close()\n        out += list(g)\n    except RuntimeError as e:\n        out.append(str(e))\n    print(out, log)\n\n\nmain()\n",
-        "import sys\n\n\ndef _gen_1(it):\n    v = next(it)\n    yield v\n\n\ndef gen(it, log):\n    try:\n        yield from _gen_1(it)\n    finally:\n        log.append(type(sys.exc_info()[1]).__name__)\n\n\ndef main():\n    log = []\n    g = gen(iter([]), log)\n    out = []\n    try:\n        out.append(next(g))\n        g.close()\n        out += list(g)\n    except RuntimeError as e:\n        out.append(str(e))\n    print(out, log)\n\n\nmain()\n",
-        Transformation("outline", "m.py", "gen", (6, 7), helper="_gen_1"),
-        True,
-    ),
-    (
-        "delegation under neither",
-        'def gen(it, log):\n    v = next(it)\n    yield v\n    log.append("after")\n    return "done"\n\n\ndef main():\n    log = []\n    g = gen(iter([]), log)\n    out = []\n    try:\n        out.append(next(g))\n        g.close()\n        out += list(g)\n    except RuntimeError as e:\n        out.append(str(e))\n    print(out, log)\n\n\nmain()\n',
-        'def _gen_1(it):\n    v = next(it)\n    yield v\n\n\ndef gen(it, log):\n    yield from _gen_1(it)\n    log.append("after")\n    return "done"\n\n\ndef main():\n    log = []\n    g = gen(iter([]), log)\n    out = []\n    try:\n        out.append(next(g))\n        g.close()\n        out += list(g)\n    except RuntimeError as e:\n        out.append(str(e))\n    print(out, log)\n\n\nmain()\n',
-        Transformation("outline", "m.py", "gen", (2, 3), helper="_gen_1"),
-        False,
-    ),
-    (
-        "extraction under a function that reads its caller's frame",
-        "import sys\n\n\ndef who():\n    return sys._getframe(1).f_code.co_name\n\n\ndef unit(n):\n    out = []\n    for i in range(n):\n        if i % 2:\n            out.append(who())\n        else:\n            out.append(i)\n    return out\n\n\nprint(unit(3))\n",
-        "import sys\n\n\ndef who():\n    return sys._getframe(1).f_code.co_name\n\n\ndef _unit_1(i, out):\n    if i % 2:\n        out.append(who())\n    else:\n        out.append(i)\n\n\ndef unit(n):\n    out = []\n    for i in range(n):\n        _unit_1(i, out)\n    return out\n\n\nprint(unit(3))\n",
-        Transformation("outline", "m.py", "unit", (11, 14), helper="_unit_1"),
-        True,
-    ),
-    (
-        "extraction in a program that counts its module's public names (assumption A4)",
-        'def unit(n):\n    out = []\n    for i in range(n):\n        if i % 2:\n            out.append(len([name for name in globals() if not name.startswith("_")]))\n        else:\n            out.append(i)\n    return out\n\n\nprint(unit(3))\n',
-        'def _unit_1(i, out):\n    if i % 2:\n        out.append(len([name for name in globals() if not name.startswith("_")]))\n    else:\n        out.append(i)\n\n\ndef unit(n):\n    out = []\n    for i in range(n):\n        _unit_1(i, out)\n    return out\n\n\nprint(unit(3))\n',
-        Transformation("outline", "m.py", "unit", (4, 7), helper="_unit_1"),
-        False,
-    ),
-    (
-        "extraction of a function that reads its own locals",
-        "def unit(n):\n    out = []\n    for i in range(n):\n        if i % 2:\n            out.append(sorted(locals()))\n        else:\n            out.append(i)\n    return out\n\n\nprint(unit(3))\n",
-        "def _unit_1(i, out):\n    if i % 2:\n        out.append(sorted(locals()))\n    else:\n        out.append(i)\n\n\ndef unit(n):\n    out = []\n    for i in range(n):\n        _unit_1(i, out)\n    return out\n\n\nprint(unit(3))\n",
-        Transformation("outline", "m.py", "unit", (4, 7), helper="_unit_1"),
-        True,
-    ),
-    (
-        "extraction beside a function that reads its own locals",
-        "def other():\n    v = 1\n    return sorted(locals())\n\n\ndef unit(n):\n    out = []\n    for i in range(n):\n        if i % 2:\n            out.append(other())\n        else:\n            out.append(i)\n    return out\n\n\nprint(unit(3))\n",
-        "def other():\n    v = 1\n    return sorted(locals())\n\n\ndef _unit_1(i, out):\n    if i % 2:\n        out.append(other())\n    else:\n        out.append(i)\n\n\ndef unit(n):\n    out = []\n    for i in range(n):\n        _unit_1(i, out)\n    return out\n\n\nprint(unit(3))\n",
-        Transformation("outline", "m.py", "unit", (9, 12), helper="_unit_1"),
-        False,
-    ),
-    (
-        "extraction of a fragment that names its caller's frame (stacklevel)",
-        'import warnings\n\n\ndef unit(n):\n    out = []\n    for i in range(n):\n        if i % 2:\n            warnings.warn("odd", stacklevel=2)\n        else:\n            out.append(i)\n    return out\n\n\nwith warnings.catch_warnings(record=True) as seen:\n    warnings.simplefilter("always")\n    exec(compile("unit(3)", "other.py", "exec"))\nprint([w.filename.rsplit("/", 1)[-1] for w in seen])\n',
-        'import warnings\n\n\ndef _unit_1(i, out):\n    if i % 2:\n        warnings.warn("odd", stacklevel=2)\n    else:\n        out.append(i)\n\n\ndef unit(n):\n    out = []\n    for i in range(n):\n        _unit_1(i, out)\n    return out\n\n\nwith warnings.catch_warnings(record=True) as seen:\n    warnings.simplefilter("always")\n    exec(compile("unit(3)", "other.py", "exec"))\nprint([w.filename.rsplit("/", 1)[-1] for w in seen])\n',
-        Transformation("outline", "m.py", "unit", (7, 10), helper="_unit_1"),
-        True,
-    ),
-    (
-        "extraction of a fragment that calls a function naming its own caller's frame",
-        'import warnings\n\n\ndef note():\n    warnings.warn("odd", stacklevel=2)\n\n\ndef unit(n):\n    out = []\n    for i in range(n):\n        if i % 2:\n            note()\n        else:\n            out.append(i)\n    return out\n\n\nwith warnings.catch_warnings(record=True) as seen:\n    warnings.simplefilter("always")\n    exec(compile("unit(3)", "other.py", "exec"))\nprint([w.filename.rsplit("/", 1)[-1] for w in seen])\n',
-        'import warnings\n\n\ndef note():\n    warnings.warn("odd", stacklevel=2)\n\n\ndef _unit_1(i, out):\n    if i % 2:\n        note()\n    else:\n        out.append(i)\n\n\ndef unit(n):\n    out = []\n    for i in range(n):\n        _unit_1(i, out)\n    return out\n\n\nwith warnings.catch_warnings(record=True) as seen:\n    warnings.simplefilter("always")\n    exec(compile("unit(3)", "other.py", "exec"))\nprint([w.filename.rsplit("/", 1)[-1] for w in seen])\n',
-        Transformation("outline", "m.py", "unit", (11, 14), helper="_unit_1"),
-        False,
-    ),
-] + [
-    (name, x, y, Transformation("outline", "m.py", function, lines, helper=extracted), refused)
-    for name, x, y, (function, lines, extracted), refused in extraction_pairs.PAIRS
-]
+Site = validator._CallSite
+Edit = Callable[[ast.Module, ast.FunctionDef, Site], None]  # changes the tree, given the extracted def and its call
 
 
-def printed(text: str) -> tuple[int, str]:
-    """A program's exit status and output, run as a script."""
+@dataclasses.dataclass(frozen=True, slots=True)
+class Step:
+    """One accepted step of the complexity extraction stage."""
+
+    before: Files
+    after: Files
+    transformation: Transformation
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Mutant:
+    operator: str
+    text: str  # the file after the transformation, mutated
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Run:
+    status: int  # the exit status
+    output: str  # the standard output
+
+
+def printed(text: str) -> Run:
+    """What a program does, run as a script."""
     with tempfile.TemporaryDirectory() as d:
         (Path(d) / "m.py").write_text(text)
         r = subprocess.run([sys.executable, "m.py"], cwd=d, capture_output=True, text=True)
-    return r.returncode, r.stdout
+    return Run(r.returncode, r.stdout)
 
 
-def seeded() -> list[str]:
-    """The names of the seeded pairs decided otherwise than stated; one line per pair is printed."""
-    wrong = []
-    for name, before, after, m, refused in SEEDED:
-        refusal = validator.check({"m.py": before}, {"m.py": after}, m, {})
-        differ = printed(before) != printed(after)
-        a4 = validator.namespace_readers({"m.py": before})
-        print(
-            f"seeded: {name}: outputs {'differ' if differ else 'equal'}; "
-            f"{'refused: ' + refusal if refusal else 'accepted'}" + f"; under assumption A4: {', '.join(a4)}" * bool(a4)
+def seeded() -> tuple[list[str], str]:
+    """(the names of the seeded pairs decided otherwise than stated, a log of one line per pair)."""
+    wrong, log = [], ""
+    for pair in extraction_pairs.PAIRS:
+        m = Transformation("outline", "m.py", pair.function, pair.lines, helper=pair.extracted)
+        refusal = validator.check({"m.py": pair.before}, {"m.py": pair.after}, m, {})
+        differ = printed(pair.before) != printed(pair.after)
+        a4 = validator.namespace_readers({"m.py": pair.before})
+        log += (
+            f"seeded: {pair.name}: outputs {'differ' if differ else 'equal'}; "
+            f"{'refused: ' + refusal if refusal else 'accepted'}"
+            + f"; under assumption A4: {', '.join(a4)}" * bool(a4)
+            + "\n"
         )
-        if differ != refused or (refusal is not None) != refused:
-            wrong.append(name)
-    return wrong
+        if differ != pair.refused or (refusal is not None) != pair.refused:
+            wrong.append(pair.name)
+    return wrong, log
 
 
-def chain(files: dict[str, str]) -> list[tuple[dict[str, str], dict[str, str], Transformation]]:
-    """The accepted steps (before, after, transformation) of the complexity extraction stage on files, pass after pass:
-    in each pass the selected extractions are tried shortest first and each one the validator accepts is kept."""
+def chain(files: Files, threshold: int) -> list[Step]:
+    """The accepted steps of the complexity extraction stage on files under threshold, pass after pass: in each pass the selected
+    extractions are tried shortest first and each one the validator accepts is kept."""
     out = []
     while True:
         kept, cur = [], files
         for m in sorted(
-            refactor._complexity_extractions(files, None, frozenset(), {})[1], key=lambda m: m.lines[1] - m.lines[0]
+            refactor._complexity_extractions(files, None, NONE, {}, threshold)[1], key=lambda m: m.lines[1] - m.lines[0]
         ):
-            nxt = refactor.emit(files, [*kept, m], frozenset(), {})
+            nxt = refactor.emit(files, [*kept, m], NONE, {}, threshold)
             if validator.check(cur, nxt, m, {}) is None:
-                out.append((cur, nxt, m))
+                out.append(Step(cur, nxt, m))
                 kept, cur = [*kept, m], nxt
         if not kept:
             return out
         files = cur
 
 
-def mutants(text: str, extracted: str) -> list[tuple[str, str]]:
-    """(operator, mutated text) for every mutant of the extraction that made the function `extracted` of text."""
+def mutants(text: str, extracted: str) -> list[Mutant]:
+    """Every mutant of the extraction that made the function `extracted` of text."""
     out = []
 
-    def mutate(op: str, edit) -> None:
+    def mutate(op: str, edit: Edit) -> None:
         t = ast.parse(text)
-        h, s = validator._top(t, extracted), validator._CallSite(t, extracted)
-        if edit(t, h, s) is not False:
-            out.append((op, ast.unparse(ast.fix_missing_locations(t))))
+        edit(t, validator._top(t, extracted), Site(t, extracted))
+        out.append(Mutant(op, ast.unparse(ast.fix_missing_locations(t))))
 
     t0 = ast.parse(text)
-    h0, s0 = validator._top(t0, extracted), validator._CallSite(t0, extracted)
+    h0, s0 = validator._top(t0, extracted), Site(t0, extracted)
     slots = []
     if isinstance(s0.stmt, ast.Assign):
         tg = s0.stmt.targets[0]
@@ -214,13 +155,13 @@ def mutants(text: str, extracted: str) -> list[tuple[str, str]]:
 
     for i in range(nin):
 
-        def drop_in(t, h, s, i=i):
+        def drop_in(t: ast.Module, h: ast.FunctionDef, s: Site, i: int = i) -> None:
             del h.args.args[i], s.call.args[i]
 
         mutate("drop_in", drop_in)
     for i in range(nin - 1):
 
-        def swap_args(t, h, s, i=i):
+        def swap_args(t: ast.Module, h: ast.FunctionDef, s: Site, i: int = i) -> None:
             a = s.call.args
             a[i], a[i + 1] = a[i + 1], a[i]
 
@@ -229,7 +170,7 @@ def mutants(text: str, extracted: str) -> list[tuple[str, str]]:
         if o in temps:
             continue
 
-        def drop_out(t, h, s, k=k):
+        def drop_out(t: ast.Module, h: ast.FunctionDef, s: Site, k: int = k) -> None:
             for r in own_returns(h):
                 if r.value is None:
                     continue
@@ -250,7 +191,7 @@ def mutants(text: str, extracted: str) -> list[tuple[str, str]]:
         for q, r0 in enumerate(rets):
             if r0.value is not None and isinstance(elts(r0)[k], ast.Name):
 
-                def none_out(t, h, s, k=k, q=q):
+                def none_out(t: ast.Module, h: ast.FunctionDef, s: Site, k: int = k, q: int = q) -> None:
                     r = own_returns(h)[q]
                     if len(slots) == 1:
                         r.value = ast.Constant(None)
@@ -261,7 +202,7 @@ def mutants(text: str, extracted: str) -> list[tuple[str, str]]:
     for i in range(len(h0.body)):
         if len(h0.body) > 1:
 
-            def drop_stmt(t, h, s, i=i):
+            def drop_stmt(t: ast.Module, h: ast.FunctionDef, s: Site, i: int = i) -> None:
                 del h.body[i]
 
             mutate("drop_stmt", drop_stmt)
@@ -270,7 +211,9 @@ def mutants(text: str, extracted: str) -> list[tuple[str, str]]:
         for new in (ast.Continue, ast.Break, ast.Return):
             if not isinstance(j, new):
 
-                def swap_jump(t, h, s, q=q, new=new):
+                def swap_jump(
+                    t: ast.Module, h: ast.FunctionDef, s: Site, q: int = q, new: type[ast.stmt] = new
+                ) -> None:
                     ts = validator._tests(s, slots, nb)
                     if q < len(ts):
                         ts[q][1].body[0] = new()
@@ -279,7 +222,7 @@ def mutants(text: str, extracted: str) -> list[tuple[str, str]]:
 
                 mutate("swap_jump", swap_jump)
 
-        def drop_jump(t, h, s, q=q):
+        def drop_jump(t: ast.Module, h: ast.FunctionDef, s: Site, q: int = q) -> None:
             del s.block[s.i + 1 + nb + q]
 
         mutate("drop_jump", drop_jump)
@@ -288,7 +231,7 @@ def mutants(text: str, extracted: str) -> list[tuple[str, str]]:
         for c in classes if tests else []:
             if elts(r0)[0].value != c:
 
-                def swap_class(t, h, s, q=q, c=c):
+                def swap_class(t: ast.Module, h: ast.FunctionDef, s: Site, q: int = q, c: object = c) -> None:
                     r = own_returns(h)[q]
                     if len(slots) == 1:
                         r.value = ast.Constant(c)
@@ -298,17 +241,18 @@ def mutants(text: str, extracted: str) -> list[tuple[str, str]]:
                 mutate("swap_class", swap_class)
 
     # an `if` with an `elif` or an `else` of the extracted function, or the one whose `else:` holds the call site
-    def chains(t, h, s):
+    def chains(t: ast.Module, h: ast.FunctionDef, s: Site) -> list[ast.If]:
         own = [n for n in ast.walk(h) if isinstance(n, ast.If) and n.orelse]
         p, f, _ = s.up[id(s.stmt)]
         return own + [p] * (isinstance(p, ast.If) and f == "orelse")
 
-    def arms(n):
+    def arms(n: ast.If) -> list[ast.If]:
+        """The arms of an if/elif chain, from its first `if`."""
         return [n, *(arms(n.orelse[0]) if len(n.orelse) == 1 and isinstance(n.orelse[0], ast.If) else [])]
 
     for q, n0 in enumerate(chains(t0, h0, s0)):
 
-        def arm_test(t, h, s, q=q):
+        def arm_test(t: ast.Module, h: ast.FunctionDef, s: Site, q: int = q) -> None:
             n = chains(t, h, s)[q]
             n.test = ast.UnaryOp(ast.Not(), n.test)
 
@@ -317,13 +261,13 @@ def mutants(text: str, extracted: str) -> list[tuple[str, str]]:
         a0 = arms(n0)
         if a0[-1].orelse:
 
-            def drop_else(t, h, s, q=q):
+            def drop_else(t: ast.Module, h: ast.FunctionDef, s: Site, q: int = q) -> None:
                 arms(chains(t, h, s)[q])[-1].orelse = []
 
             mutate("drop_else", drop_else)
         if len(a0) > 1:
 
-            def drop_arm(t, h, s, q=q):
+            def drop_arm(t: ast.Module, h: ast.FunctionDef, s: Site, q: int = q) -> None:
                 n = chains(t, h, s)[q]
                 n.orelse = n.orelse[0].orelse
 
@@ -332,46 +276,48 @@ def mutants(text: str, extracted: str) -> list[tuple[str, str]]:
                 *map(ast.dump, a0[1].body)
             ]:
 
-                def swap_arms(t, h, s, q=q):
+                def swap_arms(t: ast.Module, h: ast.FunctionDef, s: Site, q: int = q) -> None:
                     a, b = arms(chains(t, h, s)[q])[:2]
                     a.test, a.body, b.test, b.body = b.test, b.body, a.test, a.body
 
                 mutate("swap_arms", swap_arms)
 
-    def late_def(t, h, s):
+    def late_def(t: ast.Module, h: ast.FunctionDef, s: Site) -> None:
         t.body.remove(h)
         t.body.append(h)
 
     mutate("late_def", late_def)
 
-    def undelegate(t, h, s):
+    def undelegate(t: ast.Module, h: ast.FunctionDef, s: Site) -> None:
         s.stmt.value = s.call
 
-    def delegate(t, h, s):
+    def delegate(t: ast.Module, h: ast.FunctionDef, s: Site) -> None:
         s.stmt.value = ast.YieldFrom(s.call)
 
-    mutate(*(("undelegate", undelegate) if s0.delegated else ("delegate", delegate)))
     if s0.delegated:
 
-        def unyield(t, h, s):
+        def unyield(t: ast.Module, h: ast.FunctionDef, s: Site) -> None:
             y = next(n for n in ast.walk(h) if isinstance(n, ast.Yield | ast.YieldFrom))
-            p, f, _ = validator._CallSite(t, extracted).up[id(y)]
+            p, f, _ = s.up[id(y)]
             new = y.value if y.value is not None else ast.Constant(None)
             if isinstance(getattr(p, f), list):
                 getattr(p, f)[getattr(p, f).index(y)] = new
             else:
                 setattr(p, f, new)
 
+        mutate("undelegate", undelegate)
         mutate("unyield", unyield)
+    else:
+        mutate("delegate", delegate)
     for k, (slot, _, _, _) in enumerate(binds):
 
-        def bind_always(t, h, s, k=k):
+        def bind_always(t: ast.Module, h: ast.FunctionDef, s: Site, k: int = k) -> None:
             s.block[s.i + 1 + k] = s.block[s.i + 1 + k].body[0]
 
-        def drop_bind(t, h, s, k=k):
+        def drop_bind(t: ast.Module, h: ast.FunctionDef, s: Site, k: int = k) -> None:
             del s.block[s.i + 1 + k]
 
-        def flip_bind(t, h, s, k=k):
+        def flip_bind(t: ast.Module, h: ast.FunctionDef, s: Site, k: int = k) -> None:
             s.block[s.i + 1 + k].test.ops[0] = ast.Is()
 
         mutate("bind_always", bind_always)
@@ -379,7 +325,7 @@ def mutants(text: str, extracted: str) -> list[tuple[str, str]]:
         mutate("flip_bind", flip_bind)
         for q in range(len(rets)):
 
-            def none_opt(t, h, s, q=q, slot=slot):
+            def none_opt(t: ast.Module, h: ast.FunctionDef, s: Site, q: int = q, slot: str = slot) -> None:
                 r = own_returns(h)[q]
                 if len(slots) == 1:
                     r.value = ast.Constant(None)
@@ -389,23 +335,23 @@ def mutants(text: str, extracted: str) -> list[tuple[str, str]]:
             mutate("none_opt", none_opt)
     if binds:
 
-        def keep_temp(t, h, s):
+        def keep_temp(t: ast.Module, h: ast.FunctionDef, s: Site) -> None:
             del s.block[s.i + len(binds) + 1]
 
         mutate("keep_temp", keep_temp)
 
-        def drop_init(t, h, s):
+        def drop_init(t: ast.Module, h: ast.FunctionDef, s: Site) -> None:
             del h.body[isinstance(h.body[0], ast.Global)]
 
-        def late_sentinel(t, h, s):
+        def late_sentinel(t: ast.Module, h: ast.FunctionDef, s: Site) -> None:
             d = validator._sentinel(t, binds[0][2])[0]
             t.body.remove(d)
             t.body.append(d)
 
-        def plain_sentinel(t, h, s):
+        def plain_sentinel(t: ast.Module, h: ast.FunctionDef, s: Site) -> None:
             validator._sentinel(t, binds[0][2])[0].value = ast.Constant(None)
 
-        def call_sentinel(t, h, s):
+        def call_sentinel(t: ast.Module, h: ast.FunctionDef, s: Site) -> None:
             validator._sentinel(t, binds[0][2])[0].value = ast.Call(ast.Name("object", ast.Load()), [], [])
 
         for op in (drop_init, late_sentinel, plain_sentinel, call_sentinel):

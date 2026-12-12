@@ -37,7 +37,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
-import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -47,7 +47,7 @@ import subprocess
 import sys
 import time
 import traceback
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -63,11 +63,11 @@ from slop_code.metrics.quality_io import save_quality_metrics
 from reval import baselines
 from reval.benchmarks import containers
 from reval.benchmarks.scb import loop, runs
-from reval.config import cached, cfg, once, path
+from reval.config import cached, cfg, lock, once
 from reval.core import analyser, regression
 from reval.core.scope import frozen_functions, transformable
 from reval.harness import base
-from reval.workspace import EXCLUDE, python_files
+from reval.workspace import exclude, python_files
 
 NET = "c0net"  # the docker network of the sandboxes; its subnet is the one Docker allocates (rule)
 # The configurations of a library run: ReVal follows every baseline, because applying it to a recorded cell costs no
@@ -108,17 +108,24 @@ def rule() -> tuple[str, ...]:
     return ("DOCKER-USER", "-s", sub, "-j", "DROP")
 
 
-@contextlib.contextmanager
-def official(problem: str) -> Iterator[None]:
-    """Allows one official evaluation of a problem at a time on this host, across threads and processes (flock on a
-    lock file under cache/locks). An official evaluator names its container or its image by the problem, and the
+def official(problem: str) -> contextlib.AbstractContextManager[None]:
+    """Allows one official evaluation of a problem at a time on this host, across threads and processes
+    (reval.config.lock). An official evaluator names its container or its image by the problem, and the
     sessions of a run, the applications of ReVal (one process each) and a second grading may grade the same problem at
     the same time."""
-    locks = path("cache") / "locks"
-    locks.mkdir(parents=True, exist_ok=True)
-    with open(locks / f"official.{problem}", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+    return lock(f"official.{problem}")
+
+
+@functools.cache
+def text(script: Path) -> str:
+    """The text of a script of this package, read once per process."""
+    return script.read_text()
+
+
+def inner(python: Path, script: Path, cwd: Path, *args: object) -> object:
+    """What a benchmark's own code answers: the JSON document that the adapter's inner script (commit0_inner.py,
+    sweevo_inner.py) prints for args, run from cwd by the Python of the benchmark's own environment."""
+    return json.loads(out(python, "-c", text(script), *args, cwd=cwd))
 
 
 def chown(R: Path, image: str) -> None:
@@ -144,9 +151,11 @@ def prompt(baseline: str, task: str) -> str:
     SlopCodeBench's base template (cfg scb.prompt) also has, which are no part of the anti-slop treatment."""
     if baseline != "anti_slop":
         return task
-    render = lambda name: (
-        jinja2.Template(runs.template(name)).render(is_continuation=False, spec=task).partition("Your task is:")
-    )
+
+    def render(template: str) -> tuple[str, str, str]:
+        rendered = jinja2.Template(runs.template(template)).render(is_continuation=False, spec=task)
+        return rendered.partition("Your task is:")
+
     head, sep, tail = render("anti_slop")
     solve = set(render(cfg()["scb"]["prompt"])[0].split("\n"))
     return "\n".join(line for line in head.split("\n") if not (line and line.removeprefix("- ") in solve)) + sep + tail
@@ -159,11 +168,11 @@ HOOKS = ("-c", "core.hooksPath=/dev/null")  # a scratch repository runs no hook 
 class Snap:
     """The history of a workspace in a git directory outside it (with SlopCodeBench's snapshot ignore globs)."""
 
-    def __init__(self, R: Path, ws: Path):
+    def __init__(self, R: Path, ws: Path) -> None:
         self.git, self.ws = R / "snap.git", ws
         self.cmd("init", "-q")
         (self.git / "info").mkdir(exist_ok=True)  # git makes it only if its templates hold one
-        (self.git / "info/exclude").write_text("".join(g + "\n" for g in EXCLUDE))
+        (self.git / "info/exclude").write_text("".join(g + "\n" for g in exclude()))
 
     def cmd(self, *a: str) -> str:
         """The output of a git command on this history."""
@@ -248,8 +257,8 @@ class Library(loop.Loop):
                    group, the official tests: test -> passed
     missing(p, cell)  the benchmark's rule for a graded cell that has no measurable outcome"""
 
-    def __init__(self, out: Path, harness: str, retry: bool = False):
-        super().__init__(out, harness, None, retry)
+    def __init__(self, out: Path, retry: bool) -> None:
+        super().__init__(out, None, retry)
 
     def T(self, p: str) -> int:
         """A problem has one checkpoint."""
@@ -276,10 +285,7 @@ class Library(loop.Loop):
         x = Path(r["run"])
         if not runs.finished(x):
             self.evaluate(p, 1, x)
-        counts = lambda c: (lambda ev: {"pass": ev["pass_counts"], "total": ev["total_counts"]})(
-            json.loads((c / common.EVALUATION_FILENAME).read_text())
-        )
-        loop.append(d / "steps.jsonl", r | {"hidden": counts(x), "hidden_b": counts(h)})
+        loop.append(d / "steps.jsonl", r | {"hidden": loop.hidden(x), "hidden_b": loop.hidden(h)})
 
     def ready(self) -> None:
         """Checks that the drop rule of NET is in place (`iptables -C` fails without it, as after a reboot: run
@@ -371,7 +377,7 @@ class Library(loop.Loop):
 
     def reports(self, cells: list[tuple[Path, Path | None]], p: str, sub: Path) -> list[dict]:
         """SlopCodeBench's own checkpoint record (get_checkpoint_metrics) of the one cell of the problem, laid out at
-        sub as loop.scb_reports lays out a checkpoint. Its diff.json is computed from the starting main code of the
+        sub as loop.Loop.reports lays out a checkpoint. Its diff.json is computed from the starting main code of the
         problem (origin: what its session started from)."""
         [(c, _)] = cells
         m = sub / CHECKPOINT
@@ -428,33 +434,27 @@ class Library(loop.Loop):
             return {"tests": 0, "differ": bad, "volatile": [], "secs": time.monotonic() - t0, "wait": 0.0}
         return regression.audit(lambda c: self.suite(p, c), b, x)
 
-    def row(self, p: str, s: int, a: str, x: list[tuple[Path, dict, float, dict | None]]) -> dict:
+    def row(self, p: str, s: int, a: str, x: list[loop.Committed]) -> dict:
         """The row of the trajectory (loop.Loop.row) with the official outcome of its committed cell ("official"). A
         cell that the benchmark's missing-cell rule excludes has no measure: {"missing": true} (reval.evaluate then
         leaves its problem out for every configuration)."""
-        c = x[-1][0]
+        c = x[-1].dir
         if self.missing(p, c):
             return {"problem": p, "seed": s, "arm": a, "harness": self.harness, "missing": True}
         return super().row(p, s, a, x) | {"official": json.loads((c / OFFICIAL).read_text())}
 
 
-def cli(
-    prog: str,
-    bench: type[Library],
-    problems: Callable[[], list[str]],
-    prepare: Callable[[], None],
-    harness: str,
-    seed: int,
-) -> None:
-    """The command line of a library benchmark: prepare | run --out D [--retry] | apply --out D | score --out D.
-    run    the sessions of every baseline on every problem, under harness with the seed label seed, with
-           D/protocol.json as for a SlopCodeBench run; --retry attempts again the sessions whose last attempt
+def cli(name: str, bench: type[Library], problems: Callable[[], list[str]], prepare: Callable[[], None]) -> None:
+    """The command line of library benchmark `name` (reval.benchmarks.<name>): prepare | run --out D [--retry] |
+    apply --out D | score --out D.
+    run    the sessions of every baseline on every problem, with the seed label of the benchmark (cfg <name>.seed)
+           and D/protocol.json as for a SlopCodeBench run; --retry attempts again the sessions whose last attempt
            failed (loop.cell)
     apply  each of ReVal's configurations on every problem for which the cell of its baseline is graded, one
            process per application (the regression test checks share the host's core slots, containers.slot); once
            all have ended, the traceback of every failure is printed and the command fails
     score  D/rows.jsonl over CONFIGURATIONS"""
-    ap = argparse.ArgumentParser(prog=prog)
+    ap = argparse.ArgumentParser(prog=f"reval.benchmarks.{name}")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("prepare", help="prepare the benchmark on this host, once")
     for cmd, text in (
@@ -471,11 +471,12 @@ def cli(
     a = ap.parse_args()
     if a.cmd == "prepare":
         return prepare()
-    run = bench(a.out, harness, a.cmd == "run" and a.retry)
+    seed = cfg()[name]["seed"]
+    run = bench(a.out, a.cmd == "run" and a.retry)
     if a.cmd == "run":
-        return run.run(problems(), [seed], list(baselines.BASELINES))
+        return run.run(problems(), seed, baselines.BASELINES)
     if a.cmd == "score":
-        return run.score(problems(), [seed], CONFIGURATIONS)
+        return run.score(problems(), seed, CONFIGURATIONS)
     run.ready()
     steps = [
         (p, seed, configuration)

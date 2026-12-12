@@ -40,8 +40,10 @@ from __future__ import annotations
 
 import ast
 import io
+import itertools
 import tokenize
-from collections.abc import Iterator
+from bisect import bisect_left
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -53,9 +55,10 @@ MEMBER = (str, int)  # those of them whose `==` answers for no other type: `s in
 # where an expression of these classes stands inside another it is parenthesised (the grammar's loosest forms)
 LOOSE = (ast.NamedExpr, ast.Yield, ast.YieldFrom)
 BRANCH = (*LOOSE, ast.IfExp, ast.Lambda)  # as the first arm of a conditional expression, or an operand
+Position = tuple[int, int]  # (line, character) in a file's text, as tokenize gives the place of a token
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SyntaxTransformation:
     """One candidate: lines [a, b] of path's text (1-based, inclusive), in the function with qualname `unit`, are
     replaced by the lines `new`; `rule` is the name of the rule that proposes it."""
@@ -67,43 +70,61 @@ class SyntaxTransformation:
     new: tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class _Edit:
+    """What a rule proposes at one place: lines [a, b] of the text (1-based, inclusive) are replaced by the lines
+    `new`."""
+
+    lines: tuple[int, int]
+    new: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _Ladder:
+    """A ladder in a statement list: the index after its last statement, and its `match`."""
+
+    stop: int
+    edit: _Edit
+
+
 class _Source:
-    """A file's text by position (line, character): its comments, its `:` tokens and the lines inside a multi-line
-    string (re-indenting one would change it)."""
+    """A file's text by position: its comments, its `:` tokens and the lines inside a multi-line string
+    (re-indenting one would change it)."""
 
     def __init__(self, text: str) -> None:
         self.lines = text.split("\n")
-        self.comments: list[tuple[tuple[int, int], str]] = []
-        self.colons: list[tuple[int, int]] = []
+        self.comments: dict[Position, str] = {}  # in the order of the text
+        self.colons: list[Position] = []  # in the order of the text
         self.verbatim: set[int] = set()
-        fs = []
+        fstrings: list[int] = []  # the first line of each f-string that is open
         for t in tokenize.generate_tokens(io.StringIO(text).readline):
             if t.type == tokenize.COMMENT:
-                self.comments.append((t.start, t.string))
+                self.comments[t.start] = t.string
             elif t.type == tokenize.OP and t.string == ":":
                 self.colons.append(t.start)
             elif t.type == tokenize.STRING and t.end[0] > t.start[0]:
                 self.verbatim |= set(range(t.start[0] + 1, t.end[0] + 1))
             elif t.type == tokenize.FSTRING_START:
-                fs.append(t.start[0])
+                fstrings.append(t.start[0])
             elif t.type == tokenize.FSTRING_END:
-                self.verbatim |= set(range(fs.pop() + 1, t.end[0] + 1))
+                self.verbatim |= set(range(fstrings.pop() + 1, t.end[0] + 1))
 
-    def at(self, line: int, col: int) -> tuple[int, int]:
+    def at(self, line: int, col: int) -> Position:
         """An AST position (its column counts UTF-8 bytes) as (line, character)."""
         return line, len(self.lines[line - 1].encode()[:col].decode())
 
-    def start(self, n: ast.AST) -> tuple[int, int]:
+    def start(self, n: ast.AST) -> Position:
         return self.at(n.lineno, n.col_offset)
 
-    def end(self, n: ast.AST) -> tuple[int, int]:
+    def end(self, n: ast.AST) -> Position:
         return self.at(n.end_lineno, n.end_col_offset)
 
-    def between(self, p: tuple[int, int], q: tuple[int, int]) -> str:
+    def between(self, p: Position, q: Position) -> str:
         """The text from p up to q."""
-        ls = self.lines[p[0] - 1 : q[0]]
-        ls[-1] = ls[-1][: q[1]]
-        ls[0] = ls[0][p[1] :]
+        (first, start), (last, stop) = p, q
+        ls = self.lines[first - 1 : last]
+        ls[-1] = ls[-1][:stop]
+        ls[0] = ls[0][start:]
         return "\n".join(ls)
 
     def seg(self, n: ast.AST) -> str:
@@ -119,9 +140,9 @@ class _Source:
         line, col = self.start(n)
         return "elif" if self.lines[line - 1].startswith("elif", col) else "if"
 
-    def comments_in(self, p: tuple[int, int], q: tuple[int, int], indent: str) -> list[str]:
+    def comments_in(self, p: Position, q: Position, indent: str) -> list[str]:
         """The comments from p up to q, each as a line at indent."""
-        return [indent + c for at, c in self.comments if p <= at < q]
+        return [indent + c for at, c in self.comments.items() if p <= at < q]
 
     def shift(self, a: int, b: int, old: str, new: str) -> list[str]:
         """Lines a..b with the indentation old replaced by new (a line inside a string, and one that does not start
@@ -133,7 +154,8 @@ class _Source:
 
     def wrap(self, n: ast.expr, loose: tuple[type, ...]) -> str:
         """n's text, parenthesised where it would not stay one operand: n is of a loose class, a tuple written
-        without parentheses, or runs over a line end outside brackets."""
+        without parentheses, or runs over a line end outside brackets. The last two are asked of CPython's parser
+        (_single, _parses)."""
         s = self.seg(n)
         if isinstance(n, loose) or (isinstance(n, ast.Tuple) and not _single(s)) or ("\n" in s and not _parses(s)):
             return f"({s})"
@@ -142,15 +164,21 @@ class _Source:
     def test(self, n: ast.If) -> str:
         """The test of `if`/`elif` statement n as written, with the parentheses around it if it has them (the text
         from its keyword to its `:`), one operand of an `and`."""
-        t, line, col = n.test, *self.start(n)
-        colon = next(c for c in self.colons if c >= self.end(t))
+        t = n.test
+        line, col = self.start(n)
+        colon = self.colons[bisect_left(self.colons, self.end(t))]  # the first `:` after the test
         full = self.between((line, col + len(self.keyword(n))), colon).strip()
         if full != self.seg(t):
             return full
-        return self.wrap(t, BRANCH + (ast.BoolOp,) * (isinstance(t, ast.BoolOp) and isinstance(t.op, ast.Or)))
+        loose = BRANCH
+        if isinstance(t, ast.BoolOp) and isinstance(t.op, ast.Or):
+            loose = (*BRANCH, ast.BoolOp)
+        return self.wrap(t, loose)
 
 
 def _parses(s: str) -> bool:
+    """s alone is an expression. CPython's parser decides: a text that runs over a line end outside brackets is
+    none, and its SyntaxError is that answer (the rule of _Source.wrap)."""
     try:
         ast.parse(s, mode="eval")
     except SyntaxError:
@@ -159,7 +187,10 @@ def _parses(s: str) -> bool:
 
 
 def _single(s: str) -> bool:
-    """s is one argument where it stands in a call."""
+    """s is one argument where it stands in a call. CPython's parser decides: a tuple written without parentheses
+    is several arguments. A text it does not read between the brackets of a call (a tuple's text is read unless the
+    call's brackets exceed the parser's nesting limit) is none, and is parenthesised like the others (the rule of
+    _Source.wrap)."""
     try:
         return len(ast.parse(f"f({s})", mode="eval").body.args) == 1
     except SyntaxError:
@@ -244,18 +275,21 @@ def _pattern(src: _Source, t: ast.expr, s: str) -> str | None:
     return text if (by_value or by_identity) and "\n" not in text else None
 
 
-def _ladder(src: _Source, body: list[ast.stmt], i: int) -> tuple[int, tuple[int, int], tuple[str, ...]] | None:
-    """The ladder that starts at body[i]: (the index after its last statement, its lines, its `match`)."""
+def _ladder(src: _Source, body: list[ast.stmt], i: int) -> _Ladder | None:
+    """The ladder that starts at body[i]."""
     first = body[i]
-    if (
-        not isinstance(first, ast.If)
-        or src.keyword(first) != "if"
-        or (s := _subject(first.test)) is None
-        or _pattern(src, first.test, s) is None
-        or (ind := src.indent(first)) is None
-    ):
+    if not isinstance(first, ast.If) or src.keyword(first) != "if":
         return None
-    arms, own, k, node, tail = [], 0, i, first, None  # own: the index in arms of body[k]'s first arm
+    s = _subject(first.test)
+    if s is None or _pattern(src, first.test, s) is None:
+        return None
+    ind = src.indent(first)
+    if ind is None:
+        return None
+    arms: list[ast.If] = []
+    own = 0  # the index in arms of body[k]'s first arm
+    k, node = i, first
+    tail: ast.If | list[ast.stmt] | None = None  # after the last arm: an `elif` that is no test of s, or an `else`
     while True:
         arms.append(node)
         rest = node.orelse
@@ -279,8 +313,10 @@ def _ladder(src: _Source, body: list[ast.stmt], i: int) -> tuple[int, tuple[int,
     inner = src.indent(first.body[0])
     if len(arms) < 2 or inner is None or not inner.startswith(ind) or inner == ind:
         return None
-    case = ind + inner[len(ind) :]
-    new, at = [f"{ind}match {s}:"], src.start(first)
+    step = inner[len(ind) :]  # one level of indentation, as the first arm's body has it
+    case = ind + step
+    new = [f"{ind}match {s}:"]
+    at = src.start(first)
     for a in arms:
         if src.indent(a) != ind or src.indent(a.body[0]) is None:
             return None
@@ -288,7 +324,7 @@ def _ladder(src: _Source, body: list[ast.stmt], i: int) -> tuple[int, tuple[int,
         new += src.shift(a.body[0].lineno, a.body[-1].end_lineno, ind, case)
         at = (a.body[-1].end_lineno + 1, 0)
     if isinstance(tail, ast.If):  # the rest of the chain, its `elif` an `if` under `case _`
-        deep = case + inner[len(ind) :]
+        deep = case + step
         rest = src.shift(tail.lineno, tail.end_lineno, ind, deep)
         rest[0] = deep + rest[0][len(deep) + len("el") :]
         new += src.comments_in(at, src.start(tail), case) + [f"{case}case _:"] + rest
@@ -297,23 +333,25 @@ def _ladder(src: _Source, body: list[ast.stmt], i: int) -> tuple[int, tuple[int,
             return None
         new += src.comments_in(at, src.start(tail[0]), case) + [f"{case}case _:"]
         new += src.shift(tail[0].lineno, tail[-1].end_lineno, ind, case)
-    return k + 1, (first.lineno, body[k].end_lineno), tuple(new)
+    return _Ladder(k + 1, _Edit((first.lineno, body[k].end_lineno), tuple(new)))
 
 
-def _split(src: _Source, n: ast.stmt) -> tuple[tuple[int, int], tuple[str, ...]] | None:
+def _split(src: _Source, n: ast.stmt) -> _Edit | None:
     if not isinstance(n, ast.If) or src.keyword(n) != "if":
         return None
-    arms, new = _arms(src, n), src.lines[n.lineno - 1 : n.end_lineno]
-    for k, a in enumerate(arms[1:]):
-        if not _leaves(arms[k].body):
-            arms = arms[: k + 1]
+    new = src.lines[n.lineno - 1 : n.end_lineno]
+    split = False
+    for before, arm in itertools.pairwise(_arms(src, n)):
+        if not _leaves(before.body):
             break
-        line, col = src.start(a)
-        new[line - n.lineno] = new[line - n.lineno][:col] + new[line - n.lineno][col + len("el") :]
-    return ((n.lineno, n.end_lineno), tuple(new)) if len(arms) > 1 else None
+        line, col = src.start(arm)
+        row = line - n.lineno
+        new[row] = new[row][:col] + new[row][col + len("el") :]
+        split = True
+    return _Edit((n.lineno, n.end_lineno), tuple(new)) if split else None
 
 
-def _conjunction(src: _Source, n: ast.stmt) -> tuple[tuple[int, int], tuple[str, ...]] | None:
+def _conjunction(src: _Source, n: ast.stmt) -> _Edit | None:
     if not (
         isinstance(n, ast.If)
         and not n.orelse
@@ -328,19 +366,16 @@ def _conjunction(src: _Source, n: ast.stmt) -> tuple[tuple[int, int], tuple[str,
     a, b = src.test(n), src.test(m)
     kept = [
         c
-        for at, c in src.comments
+        for at, c in src.comments.items()
         if src.start(n) <= at < src.start(m.body[0])
         and not any(src.start(x) <= at < src.end(x) for x in (n.test, m.test))
     ]
     head = f"{ind}{src.keyword(n)} {a} and {b}:".split("\n")
-    return (n.lineno, n.end_lineno), (
-        *(ind + c for c in kept),
-        *head,
-        *src.shift(m.body[0].lineno, m.end_lineno, inner, mid),
-    )
+    new = (*(ind + c for c in kept), *head, *src.shift(m.body[0].lineno, m.end_lineno, inner, mid))
+    return _Edit((n.lineno, n.end_lineno), new)
 
 
-def _default(src: _Source, n: ast.stmt) -> tuple[tuple[int, int], tuple[str, ...]] | None:
+def _default(src: _Source, n: ast.stmt) -> _Edit | None:
     if not (
         isinstance(n, ast.If)
         and not n.orelse
@@ -358,26 +393,26 @@ def _default(src: _Source, n: ast.stmt) -> tuple[tuple[int, int], tuple[str, ...
         return None
     kept = [
         ind + c
-        for at, c in src.comments
+        for at, c in src.comments.items()
         if src.start(n) <= at < (n.end_lineno + 1, 0) and not src.start(a.value) <= at < src.end(a.value)
     ]
     text = f"{ind}{t.id} = {t.id} if {t.id} is not None else {src.wrap(a.value, LOOSE)}"
-    return (n.lineno, n.end_lineno), (*kept, *text.split("\n"))
+    return _Edit((n.lineno, n.end_lineno), (*kept, *text.split("\n")))
 
 
-def _swap(src: _Source, e: ast.IfExp) -> tuple[tuple[int, int], tuple[str, ...]] | None:
+def _swap(src: _Source, e: ast.IfExp) -> _Edit | None:
     if not _none(e.test, ast.Is):
         return None
     left = e.test.left
-    operand = (*BRANCH, ast.BoolOp, ast.Compare) + (ast.UnaryOp,) * (
-        isinstance(left, ast.UnaryOp) and isinstance(left.op, ast.Not)
-    )
+    operand = (*BRANCH, ast.BoolOp, ast.Compare)
+    if isinstance(left, ast.UnaryOp) and isinstance(left.op, ast.Not):
+        operand = (*operand, ast.UnaryOp)
     text = f"{src.wrap(e.orelse, BRANCH)} if {src.wrap(left, operand)} is not None else {src.wrap(e.body, LOOSE)}"
     (a, c0), (b, c1) = src.start(e), src.end(e)
-    return (a, b), tuple((src.lines[a - 1][:c0] + text + src.lines[b - 1][c1:]).split("\n"))
+    return _Edit((a, b), tuple((src.lines[a - 1][:c0] + text + src.lines[b - 1][c1:]).split("\n")))
 
 
-def _return(src: _Source, fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[tuple[int, int], tuple[str, ...]] | None:
+def _return(src: _Source, fn: ast.FunctionDef | ast.AsyncFunctionDef) -> _Edit | None:
     r = fn.body[-1]
     if not (
         len(fn.body) > 1
@@ -390,52 +425,65 @@ def _return(src: _Source, fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[t
     ind = src.indent(r)
     if ind is None:
         return None
-    return (r.lineno, r.end_lineno), tuple(src.comments_in(src.start(r), (r.end_lineno + 1, 0), ind))
+    return _Edit((r.lineno, r.end_lineno), tuple(src.comments_in(src.start(r), (r.end_lineno + 1, 0), ind)))
+
+
+# the rules that are asked of each statement of a statement list, in the order their candidates are proposed
+_STATEMENT_RULES: dict[str, Callable[[_Source, ast.stmt], _Edit | None]] = {
+    "split": _split,
+    "conjunction": _conjunction,
+    "default": _default,
+}
 
 
 def _candidates(
-    src: _Source, node: ast.AST, scope: tuple[str, ...], fn: ast.AST | None
-) -> Iterator[tuple[str, str, tuple[int, int], tuple[str, ...]]]:
-    """(rule, qualname of the function, lines, new lines) of every candidate under node whose innermost def or class
-    is a function (fn: node's, None when it is a class or the module; scope: the names of the defs and classes
-    around node)."""
+    src: _Source, path: str, node: ast.AST, scope: tuple[str, ...], in_function: bool
+) -> Iterator[SyntaxTransformation]:
+    """Every candidate under node whose innermost def or class is a function (in_function: node's is one; scope: the
+    names of the defs and classes around node)."""
+    unit = ".".join(scope)
     for _, value in ast.iter_fields(node):
-        if fn is not None and isinstance(value, list) and value and isinstance(value[0], ast.stmt):
+        if in_function and isinstance(value, list) and value and isinstance(value[0], ast.stmt):
             i = 0
             while i < len(value):
-                r = _ladder(src, value, i)
-                if r is not None:
-                    yield "ladder", ".".join(scope), *r[1:]
-                i = r[0] if r is not None else i + 1
+                ladder = _ladder(src, value, i)
+                if ladder is None:
+                    i += 1
+                else:
+                    yield SyntaxTransformation("ladder", path, unit, ladder.edit.lines, ladder.edit.new)
+                    i = ladder.stop
             for s in value:
-                for rule, f in (("split", _split), ("conjunction", _conjunction), ("default", _default)):
-                    if (r := f(src, s)) is not None:
-                        yield rule, ".".join(scope), *r
+                for rule, propose in _STATEMENT_RULES.items():
+                    edit = propose(src, s)
+                    if edit is not None:
+                        yield SyntaxTransformation(rule, path, unit, edit.lines, edit.new)
         for child in value if isinstance(value, list) else [value]:
             if isinstance(child, (*FUNCS, ast.ClassDef)):
                 inner = (*scope, child.name)
-                if isinstance(child, FUNCS) and (r := _return(src, child)) is not None:
-                    yield "return", ".".join(inner), *r
-                yield from _candidates(src, child, inner, child if isinstance(child, FUNCS) else None)
+                if isinstance(child, FUNCS) and (edit := _return(src, child)) is not None:
+                    yield SyntaxTransformation("return", path, ".".join(inner), edit.lines, edit.new)
+                yield from _candidates(src, path, child, inner, isinstance(child, FUNCS))
             elif isinstance(child, ast.AST):
-                if fn is not None and isinstance(child, ast.IfExp) and (r := _swap(src, child)) is not None:
-                    yield "swap", ".".join(scope), *r
-                yield from _candidates(src, child, scope, fn)
+                if in_function and isinstance(child, ast.IfExp) and (edit := _swap(src, child)) is not None:
+                    yield SyntaxTransformation("swap", path, unit, edit.lines, edit.new)
+                yield from _candidates(src, path, child, scope, in_function)
 
 
 def candidates(path: str, text: str) -> list[SyntaxTransformation]:
     """Every candidate syntax transformation in the file's functions, the narrowest first (a candidate inside the
     lines of another comes before it)."""
-    out = [
-        SyntaxTransformation(rule, path, unit, lines, new)
-        for rule, unit, lines, new in _candidates(_Source(text), ast.parse(text), (), None)
-    ]
-    return sorted(out, key=lambda r: (r.lines[1] - r.lines[0], r.lines))
+
+    def width_then_place(r: SyntaxTransformation) -> tuple[int, tuple[int, int]]:
+        first, last = r.lines
+        return last - first, r.lines
+
+    return sorted(_candidates(_Source(text), path, ast.parse(text), (), False), key=width_then_place)
 
 
 def apply(text: str, rs: list[SyntaxTransformation]) -> str:
     """text with the transformations rs applied (all of this text, no two sharing a line)."""
     ls = text.split("\n")
     for r in sorted(rs, key=lambda r: r.lines, reverse=True):
-        ls[r.lines[0] - 1 : r.lines[1]] = r.new
+        first, last = r.lines
+        ls[first - 1 : last] = r.new
     return "\n".join(ls)

@@ -8,9 +8,11 @@ Python file is context. With a starting git ref, the functions whose text is the
 Candidate. The files a refactoring changed are written to a copy of the directory, never to the directory itself
 before the regression test check has compared both versions (place); commit writes them into the directory.
 
-Tests. A test command runs in a fresh copy of each version, from the copy's root. pytest writes a JUnit XML report
-because PYTEST_ADDOPTS asks for one, whatever command starts it; the report gives each test's outcome and message. A
-command that writes no report counts as one test, whose outcome is its exit status.
+Tests. The test command is a program and its arguments, written as on a command line and run without a shell, in a
+fresh copy of each version, from the copy's root. pytest writes a JUnit XML report because PYTEST_ADDOPTS asks for
+one, whatever command starts it; the report gives each test's outcome and message. A command that writes no report
+counts as one test, whose outcome is its exit status. A command that cannot be started raises the operating system's
+error, and nothing is committed.
 
 Every copy lives under one scratch directory that the caller creates and removes.
 """
@@ -33,9 +35,10 @@ from scb_check.config import Config
 from scb_check.walker import DEFAULT_EXCLUDED_DIRS, walk_python_files
 
 from reval.core import analyser, regression
+from reval.core.interface import State
 from reval.core.scope import frozen_functions, is_test, transformable
 
-PYTEST = shlex.join([sys.executable, "-m", "pytest", "-q"])  # the default test command: the running interpreter's
+PYTEST = shlex.join([sys.executable, "-m", "pytest"])  # the default test command: the running interpreter's pytest
 
 
 @dataclass
@@ -44,7 +47,7 @@ class Workspace:
 
     scratch  an existing directory for the copies, removed by the caller
     since    the git ref the session started from (None: no function is frozen)
-    tests    the test command, a shell command; None: PYTEST if the directory has test files; "": no test is run
+    tests    the test command; None: PYTEST if the directory has test files; "": no test is run
     python   the (major, minor) version of the interpreter that runs the program
     changed  the files place wrote to the candidate copy (relative path -> text)"""
 
@@ -55,12 +58,13 @@ class Workspace:
     python: tuple[int, int]
     changed: dict[str, str] = field(default_factory=dict)
 
-    def state(self) -> dict:
+    def state(self) -> State:
         """The state of the directory as it is now."""
         texts, main = {}, set()
         for f in sorted(walk_python_files(self.root, Config(exclude=(), base_dir=self.root))):
             rel, raw = f.relative_to(self.root).as_posix(), f.read_bytes()
-            texts[rel] = text = raw.decode("utf-8", errors="replace")
+            text = raw.decode("utf-8", errors="replace")
+            texts[rel] = text
             if text.encode() == raw and "\r" not in text and not is_test(rel) and analyser.parses(text):
                 main.add(rel)
         files = transformable({f: t for f, t in texts.items() if f in main})
@@ -68,7 +72,7 @@ class Workspace:
         frozen = frozen_functions(files, texts_at(self.root, self.since, list(files))) if self.since else frozenset()
         return {"run": str(self.root), "files": files, "context": context, "frozen": frozen, "python": self.python}
 
-    def place(self, parent: dict, files: dict[str, str]) -> dict:
+    def place(self, parent: State, files: dict[str, str]) -> State:
         """parent's state with files written over a copy of its directory; the directory itself is not written."""
         tree = self.scratch / "after" / self.root.name
         copy(Path(parent["run"]), tree)
@@ -77,49 +81,46 @@ class Workspace:
         self.changed = files
         return {**parent, "run": str(tree), "files": {**parent["files"], **files}}
 
-    def audit(self, b: dict, x: dict) -> dict:
+    def audit(self, b: State, x: State) -> regression.Check:
         """The regression test check of state x against state b (regression.audit) with the test command."""
         command = self.tests
-        if command is None:
-            command = PYTEST if any(map(is_test, b["context"])) else ""
-            if command and importlib.util.find_spec("pytest") is None:
+        if command is None and any(map(is_test, b["context"])):
+            if importlib.util.find_spec("pytest") is None:
                 raise RuntimeError(
                     f"the workspace has tests and {sys.executable} has no pytest to run them: "
                     "pass --tests CMD (the command that runs them) or --no-tests"
                 )
+            command = PYTEST
         return regression.audit(functools.partial(self.run_tests, command), Path(b["run"]), Path(x["run"]))
 
-    def run_tests(self, command: str, snapshot: Path) -> tuple[dict[str, list], float]:
-        """One run of the test command on a fresh copy of snapshot: ({test: [outcome, message]}, 0.0: no run waits
-        for a slot). The copy keeps the directory's name and is removed after the run."""
+    def run_tests(self, command: str | None, snapshot: Path) -> tuple[dict[str, list[str]], float]:
+        """One run of the test command (None or "": no test is run) on a fresh copy of snapshot:
+        ({test: [outcome, message]}, 0.0: no run waits for a slot). The copy keeps the directory's name and is
+        removed after the run."""
         if not command:
             return {}, 0.0
         with tempfile.TemporaryDirectory(dir=self.scratch) as td:
-            tree, report, output = Path(td) / self.root.name, Path(td) / "junit.xml", Path(td) / "output"
+            tree, report = Path(td) / self.root.name, Path(td) / "junit.xml"
             copy(snapshot, tree)
             # The changed modules must be imported from the copy, also when the environment holds the workspace as
             # an editable install (which names the directory itself): their import roots come first on the path.
-            path = [*import_roots(tree, self.changed), *filter(None, [os.environ.get("PYTHONPATH")])]
+            path = import_roots(tree, self.changed)
+            if os.environ.get("PYTHONPATH"):
+                path.append(os.environ["PYTHONPATH"])
             addopts = f"{os.environ.get('PYTEST_ADDOPTS', '')} --junitxml={shlex.quote(str(report))}"
-            with output.open("wb") as out:
-                code = subprocess.run(
-                    command,
-                    shell=True,
-                    cwd=tree,
-                    stdin=subprocess.DEVNULL,
-                    stdout=out,
-                    stderr=subprocess.STDOUT,
-                    env={**os.environ, "PYTEST_ADDOPTS": addopts.strip(), "PYTHONPATH": os.pathsep.join(path)},
-                ).returncode
-            if code in (126, 127):  # the shell found no such command, or could not execute it: no test was run
-                raise RuntimeError(
-                    f"the test command could not be run: {command}\n{output.read_text(errors='replace').strip()}"
-                )
+            code = subprocess.run(
+                shlex.split(command),
+                cwd=tree,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env={**os.environ, "PYTEST_ADDOPTS": addopts.strip(), "PYTHONPATH": os.pathsep.join(path)},
+            ).returncode
             if not report.exists():
                 return {command: ["passed" if code == 0 else "failed", f"exit status {code}"]}, 0.0
             return junit(report), 0.0
 
-    def commit(self, b: dict) -> bool:
+    def commit(self, b: State) -> bool:
         """Writes the candidate's changed files into the directory. Nothing is written, and the answer is False,
         when one of them no longer holds the text of state b: the directory was edited during the check."""
         if any((self.root / f).read_bytes() != b["files"][f].encode() for f in self.changed):
@@ -146,7 +147,7 @@ def import_roots(tree: Path, files: dict[str, str]) -> list[str]:
     return sorted(roots)
 
 
-def junit(report: Path) -> dict[str, list]:
+def junit(report: Path) -> dict[str, list[str]]:
     """The tests of a JUnit XML report: {test: [outcome, message]}, outcome "passed" or the element that reports
     otherwise ("failure", "error", "skipped") and message that element's."""
     tests = {}
@@ -175,7 +176,7 @@ def texts_at(root: Path, ref: str, files: list[str]) -> dict[str, str]:
     texts, at = {}, 0
     for f in files:
         end = out.index(b"\n", at)
-        header = out[at:end].split()
+        header = out[at:end].split()  # <object name> <type> <size>, or <the name asked for> missing
         at = end + 1
         if header[-1] != b"missing":
             size = int(header[2])

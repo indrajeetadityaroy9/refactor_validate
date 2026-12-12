@@ -12,6 +12,7 @@ on the session's own snapshot: its difference is no evidence about ReVal."""
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -22,7 +23,7 @@ from reval.benchmarks.scb import loop, runs
 from reval.evaluate import differing
 
 
-def passes(p: str, t: int, c: Path, n: int, scratch: Path) -> dict[tuple, int]:
+def passes(p: str, t: int, c: Path, n: int, scratch: Path) -> collections.Counter[tuple]:
     """Per hidden test (checkpoint of the test, name): its passes over n fresh evaluations of checkpoint dir c."""
 
     def once(i: int) -> list[list]:
@@ -32,8 +33,7 @@ def passes(p: str, t: int, c: Path, n: int, scratch: Path) -> dict[tuple, int]:
         return loop.tests(d)["passed"]
 
     with ThreadPoolExecutor(n) as pool:
-        seen = [tuple(k) for ok in pool.map(once, range(n)) for k in ok]
-    return {k: seen.count(k) for k in set(seen)}
+        return collections.Counter(tuple(k) for ok in pool.map(once, range(n)) for k in ok)
 
 
 if __name__ == "__main__":
@@ -49,8 +49,9 @@ if __name__ == "__main__":
     out = []
     with tempfile.TemporaryDirectory(dir=a.run) as td:
         for r in rows:
-            cells = sorted({d[1] for d in differing(r)})
-            for t in cells:
+            # a row of differing: [problem, t, checkpoint of the test, name, outcome in b_t, outcome in x_t]
+            differ = [(t, checkpoint, test) for _, t, checkpoint, test, _, _ in differing(r)]
+            for t in sorted({t for t, _, _ in differ}):
                 b, x = (
                     passes(r["problem"], t, Path(side[t - 1]), a.n, Path(td)) for side in (r["b"]["dirs"], r["dirs"])
                 )
@@ -59,14 +60,14 @@ if __name__ == "__main__":
                         "problem": r["problem"],
                         "arm": r["arm"],
                         "t": t,
-                        "checkpoint": d[2],
-                        "test": d[3],
-                        "b": b.get((d[2], d[3]), 0),
-                        "x": x.get((d[2], d[3]), 0),
+                        "checkpoint": checkpoint,
+                        "test": test,
+                        "b": b[checkpoint, test],
+                        "x": x[checkpoint, test],
                         "n": a.n,
                     }
-                    for d in differing(r)
-                    if d[1] == t
+                    for at, checkpoint, test in differ
+                    if at == t
                 ]
     a.out.write_text(json.dumps(out, indent=1))
     for o in out:

@@ -34,6 +34,8 @@ def transformable(files: dict[str, str]) -> dict[str, str]:
     the program ReVal transforms and belongs to its context."""
 
     def parses(text: str) -> bool:
+        """Whether CPython parses text. Its refusal is the answer: a SyntaxError, or the ValueError it raises for a
+        text that cannot be encoded as source."""
         try:
             ast.parse(text)
         except (SyntaxError, ValueError):

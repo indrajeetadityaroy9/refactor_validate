@@ -11,6 +11,8 @@ Prints PASS or FAIL with the numbers for each; exit status 0 iff both pass."""
 
 import sys
 
+from snapshots import NONE, PYTHON, THRESHOLD
+
 from reval.core import analyser, pipeline, refactor, scope
 
 BODY = """    for item in items:
@@ -23,46 +25,50 @@ BODY = """    for item in items:
 """
 START = {"a.py": "def f(items, out):\n    return None\n", "b.py": "def g(items, out):\n" + BODY}
 SESSION = {"a.py": "def f(items, out):\n" + BODY + "    return None\n", "b.py": START["b.py"]}
-PYTHON = (3, 12)
-
-files, frozen = SESSION, scope.frozen_functions(SESSION, START)
-after, transformations = refactor.fixpoint(files, {}, frozen, PYTHON)
-alone, _ = refactor.fixpoint({"a.py": SESSION["a.py"]}, {"b.py": SESSION["b.py"]}, frozenset(), PYTHON)
-facts = {
-    "files": sorted(files),
-    "frozen": sorted(frozen),
-    "transformations": len(transformations),
-    "flagged_before": analyser.flagged(SESSION),
-    "flagged_after": analyser.flagged(after),
-    "flagged_after_changed_file_alone": analyser.flagged({**SESSION, **alone}),
-    "b.py_unchanged": after["b.py"] == SESSION["b.py"],
-}
-scope_ok = (
-    facts["files"] == ["a.py", "b.py"]
-    and facts["frozen"] == [("b.py", "g")]
-    and facts["flagged_after"] <= facts["flagged_before"]
-    and facts["b.py_unchanged"]
-    and refactor.cost(after) <= refactor.cost(files)
-)
-print("PASS" if scope_ok else "FAIL", "scope", facts)
-
 LEGACY = {"app.py": "def f(x):\n    return x + 1\n", "legacy.py": 'def g(x):\n    print "hi"\n    return x\n'}
-analysed = {f: t for f, t in LEGACY.items() if analyser.parses(t)}
-files = scope.transformable(analysed)
-row = pipeline.apply(
-    None,
-    {
-        "run": "r",
-        "files": files,
-        "frozen": frozenset(),
-        "python": PYTHON,
-        "context": {f: t for f, t in analysed.items() if f not in files},
-    },
-)
-parses_ok = sorted(analysed) == ["app.py", "legacy.py"] and sorted(files) == ["app.py"] and row["run"] == "r"
-print(
-    "PASS" if parses_ok else "FAIL",
-    "parses",
-    {"analysed": sorted(analysed), "files": sorted(files), "before": row["before"]},
-)
-sys.exit(not (scope_ok and parses_ok))
+
+
+def scope_passes() -> bool:
+    """The check `scope` of the module docstring; prints its line."""
+    frozen = scope.frozen_functions(SESSION, START)
+    after, transformations = refactor.fixpoint(SESSION, {}, frozen, PYTHON, THRESHOLD)
+    alone, _ = refactor.fixpoint({"a.py": SESSION["a.py"]}, {"b.py": SESSION["b.py"]}, NONE, PYTHON, THRESHOLD)
+    facts = {
+        "files": sorted(SESSION),
+        "frozen": sorted(frozen),
+        "transformations": len(transformations),
+        "flagged_before": analyser.flagged(SESSION),
+        "flagged_after": analyser.flagged(after),
+        "flagged_after_changed_file_alone": analyser.flagged({**SESSION, **alone}),
+        "b.py_unchanged": after["b.py"] == SESSION["b.py"],
+    }
+    ok = (
+        facts["frozen"] == [("b.py", "g")]
+        and facts["flagged_after"] <= facts["flagged_before"]
+        and facts["b.py_unchanged"]
+        and refactor.cost(after, THRESHOLD) <= refactor.cost(SESSION, THRESHOLD)
+    )
+    print("PASS" if ok else "FAIL", "scope", facts)
+    return ok
+
+
+def parses_passes() -> bool:
+    """The check `parses` of the module docstring; prints its line."""
+    analysed = {f: t for f, t in LEGACY.items() if analyser.parses(t)}
+    files = scope.transformable(analysed)
+    context = {f: t for f, t in analysed.items() if f not in files}
+    state = {"run": "r", "files": files, "frozen": NONE, "python": PYTHON, "context": context}
+    row = pipeline.apply(None, state)
+    ok = sorted(analysed) == ["app.py", "legacy.py"] and sorted(files) == ["app.py"] and row["run"] == "r"
+    print(
+        "PASS" if ok else "FAIL",
+        "parses",
+        {"analysed": sorted(analysed), "files": sorted(files), "before": row["before"]},
+    )
+    return ok
+
+
+if __name__ == "__main__":
+    # both are run, whatever the first one finds
+    results = [scope_passes(), parses_passes()]
+    sys.exit(not all(results))

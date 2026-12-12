@@ -34,7 +34,7 @@ class Agent(DefaultAgent):
     become user messages: the start's after the task, a step's after its observations (a FormatError's after the
     agent's error message)."""
 
-    def __init__(self, model: LitellmModel, env: Container, spec: dict, **kwargs: object):
+    def __init__(self, model: LitellmModel, env: Container, spec: dict, **kwargs: object) -> None:
         super().__init__(model, env, **kwargs)
         self.spec, self.session = spec, uuid.uuid4().hex
 
@@ -66,6 +66,8 @@ class Agent(DefaultAgent):
         return super().query()
 
     def step(self) -> list[dict]:
+        # Rule of the experiment: a response the harness rejects is a step of the session too (ok False), so the
+        # observers see it; the harness then handles its FormatError as it always does.
         try:
             return super().step()
         except FormatError as e:  # run() adds e.messages after the step

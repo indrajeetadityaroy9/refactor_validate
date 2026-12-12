@@ -17,50 +17,83 @@ import signal
 import subprocess
 import sys
 
-spec = json.loads(sys.argv[1])
-os.chdir(spec["workspace"])
-run = lambda cmd: subprocess.run(cmd, capture_output=True, text=True)
-venv, tvenv = spec["venv"], "/tmp/t"
-run(["uv", "venv", "-q", venv])
-if (
-    os.path.exists("requirements.txt")
-    and run(["uv", "pip", "install", "-q", "--python", f"{venv}/bin/python", "-r", "requirements.txt"]).returncode
-):
-    run(["uv", "venv", "-q", "--clear", venv])
-run(["uv", "venv", "-q", tvenv])
-if (t := run(["uv", "pip", "install", "-q", "--python", f"{tvenv}/bin/python", *spec["test_packages"]])).returncode:
-    sys.exit(f"test runner install failed: {t.stderr}")
-purelib = "import sysconfig; print(sysconfig.get_paths()['purelib'])"
-site, tsite = (run([f"{v}/bin/python", "-c", purelib]).stdout.strip() for v in (venv, tvenv))
-open(os.path.join(site, "reval_suite.pth"), "w").write(tsite + "\n")
-p = subprocess.Popen(
-    [
-        f"{venv}/bin/python",
-        "-m",
-        "pytest",
-        "-q",
-        "-p",
-        "no:cacheprovider",
-        "--json-report",
-        "--json-report-file=/tmp/r.json",
-        f"--timeout={spec['timeout']:g}",
-    ],
-    stdout=subprocess.DEVNULL,
-    stderr=subprocess.DEVNULL,
-    start_new_session=True,
-)
-os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)
-os.killpg(p.pid, signal.SIGKILL)  # a process the tests left running cannot block the container
-p.wait()
-out = {}
-if os.path.exists("/tmp/r.json"):  # pytest that crashed early writes no report
-    rep = json.load(open("/tmp/r.json"))
-    for t in rep["tests"]:
-        failed = next(
-            (t[k] for k in ("setup", "call", "teardown") if t.get(k, {}).get("outcome") in ("failed", "error")), {}
-        )
-        out[t["nodeid"]] = [t["outcome"], failed.get("crash", {}).get("message", "")]
-    for c in rep.get("collectors", []):
-        if c["outcome"] == "failed" and c["nodeid"]:
-            out[c["nodeid"]] = ["error", (c.get("longrepr", "").strip().splitlines() or [""])[-1]]
-print(json.dumps(out))
+TEST_VENV = "/tmp/t"  # the venv of the test runner
+REPORT = "/tmp/r.json"  # pytest's JSON report
+PURELIB = "import sysconfig; print(sysconfig.get_paths()['purelib'])"  # prints the site-packages of its interpreter
+
+
+def run(cmd: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def install(venv: str, packages: list[str]) -> None:
+    """Makes the program's venv with the workspace's requirements (an empty venv if they do not install: the tests
+    then fail on their imports, which is the outcome of that workspace) and the test runner's venv with packages,
+    and links the second into the first. Exits if the test runner does not install."""
+    run(["uv", "venv", "-q", venv])
+    if (
+        os.path.exists("requirements.txt")
+        and run(["uv", "pip", "install", "-q", "--python", f"{venv}/bin/python", "-r", "requirements.txt"]).returncode
+    ):
+        run(["uv", "venv", "-q", "--clear", venv])
+    run(["uv", "venv", "-q", TEST_VENV])
+    runner = run(["uv", "pip", "install", "-q", "--python", f"{TEST_VENV}/bin/python", *packages])
+    if runner.returncode:
+        sys.exit(f"test runner install failed: {runner.stderr}")
+    site, test_site = (run([f"{v}/bin/python", "-c", PURELIB]).stdout.strip() for v in (venv, TEST_VENV))
+    with open(os.path.join(site, "reval_suite.pth"), "w") as f:
+        f.write(test_site + "\n")
+
+
+def run_tests(venv: str, timeout: float) -> None:
+    """Runs pytest from the workspace root with the per-test timeout, writing REPORT; then kills what the tests left
+    running, so that no such process can block the container."""
+    p = subprocess.Popen(
+        [
+            f"{venv}/bin/python",
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "--json-report",
+            f"--json-report-file={REPORT}",
+            f"--timeout={timeout:g}",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)
+    os.killpg(p.pid, signal.SIGKILL)
+    p.wait()
+
+
+def outcomes() -> dict[str, list[str]]:
+    """{test id: [outcome, message]} of REPORT, for the tests and the collectors that failed; {} without a report
+    (pytest crashed before writing one)."""
+    out = {}
+    if os.path.exists(REPORT):
+        with open(REPORT) as f:
+            report = json.load(f)
+        for t in report["tests"]:
+            failed = next(
+                (t[k] for k in ("setup", "call", "teardown") if t.get(k, {}).get("outcome") in ("failed", "error")), {}
+            )
+            out[t["nodeid"]] = [t["outcome"], failed.get("crash", {}).get("message", "")]
+        for c in report.get("collectors", []):
+            if c["outcome"] == "failed" and c["nodeid"]:
+                out[c["nodeid"]] = ["error", (c.get("longrepr", "").strip().splitlines() or [""])[-1]]
+    return out
+
+
+def main() -> None:
+    spec = json.loads(sys.argv[1])
+    os.chdir(spec["workspace"])
+    install(spec["venv"], spec["test_packages"])
+    run_tests(spec["venv"], spec["timeout"])
+    print(json.dumps(outcomes()))
+
+
+if __name__ == "__main__":
+    main()

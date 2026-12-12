@@ -8,29 +8,47 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import TypedDict
+
+# One run of a snapshot's own tests: ({test: [outcome, message]}, the seconds it waited for a core slot).
+Suite = Callable[[Path], tuple[dict[str, list[str]], float]]
 
 
-def audit(suite: Callable[[Path], tuple[dict[str, list], float]], b: Path, x: Path) -> dict:
+class Check(TypedDict):
+    """The record of a regression test check (its keys are a frozen on-disk format):
+
+    tests     the number of tests on the snapshot before (0: no evidence)
+    differ    the tests that refute the snapshot after
+    volatile  the tests that differ by chance on either snapshot
+    secs      the wall-clock seconds
+    wait      of those, the seconds the test containers waited for a slot (the two suites run at the same time, so
+              the longer wait of each pair counts)"""
+
+    tests: int
+    differ: list[str]
+    volatile: list[str]
+    secs: float
+    wait: float
+
+
+def audit(suite: Suite, b: Path, x: Path) -> Check:
     """Compares the workspace's tests on the snapshot after (x) with those on the snapshot before (b).
 
-    suite runs one snapshot's own tests and returns ({test: [outcome, message]}, the seconds it waited for a core
-    slot). A test differs when its outcome or message on x is not the one on b. When any test differs, both suites
-    run once more: a test refutes x only if b's second run repeats b's first result and x's second run again differs
-    from it. Any other differing test is volatile: it fails by chance on either snapshot and is no evidence.
-
-    Returns {"tests": the number of tests on b (0: no evidence), "differ": the tests refuting x, "volatile": the
-    volatile tests, "secs": the wall-clock seconds, "wait": of those, the seconds the test containers waited for a
-    slot (the two suites run at the same time, so the longer wait of each pair counts)}."""
+    A test differs when its outcome or message on x is not the one on b. When any test differs, both suites run once
+    more: a test refutes x only if b's second run repeats b's first result and x's second run again differs from it.
+    Any other differing test is volatile: it fails by chance on either snapshot and is no evidence."""
+    snapshots = (b, x)
     t0 = time.monotonic()
-    with ThreadPoolExecutor(2) as pool:
-        (sb, wb), (sx, wx) = pool.map(suite, (b, x))
-        differ = {t for t in sb.keys() | sx.keys() if sb.get(t) != sx.get(t)}
-        (sb2, wb2), (sx2, wx2) = pool.map(suite, (b, x)) if differ else ((sb, 0.0), (sx, 0.0))
-    real = {t for t in differ if sb.get(t) == sb2.get(t) != sx2.get(t)}
+    with ThreadPoolExecutor(len(snapshots)) as pool:
+        (before, wait_b), (after, wait_x) = pool.map(suite, snapshots)
+        differ = {t for t in before.keys() | after.keys() if before.get(t) != after.get(t)}
+        again = pool.map(suite, snapshots) if differ else ((before, 0.0), (after, 0.0))
+        (before_again, wait_b_again), (after_again, wait_x_again) = again
+    real = {t for t in differ if before.get(t) == before_again.get(t) != after_again.get(t)}
     return {
-        "tests": len(sb),
+        "tests": len(before),
         "differ": sorted(real),
         "volatile": sorted(differ - real),
         "secs": time.monotonic() - t0,
-        "wait": max(wb, wx) + max(wb2, wx2),
+        "wait": max(wait_b, wait_x) + max(wait_b_again, wait_x_again),
     }

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import http
 import json
 import threading
 import time
@@ -73,6 +74,8 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         raw, log = body["event"], functools.partial(append, Path(body["log"]))
         answer, error, t0 = None, None, time.monotonic()
+        # Rule of the experiment: an observer that raises is an infrastructure failure of the session, recorded as an
+        # "error" row of its LOG and reported to the relay, which raises it in the session's process.
         try:
             event = Event(
                 harness=body["harness"], **raw | {"root": Path(raw["root"]), "transcript": Path(raw["transcript"])}
@@ -83,7 +86,7 @@ class Handler(BaseHTTPRequestHandler):
             log({"event": "error", "error": error})
         log({"event": "observer", "secs": time.monotonic() - t0})
         data = json.dumps({"context": answer, "error": error}).encode()
-        self.send_response(200)
+        self.send_response(http.HTTPStatus.OK)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -107,8 +110,8 @@ def url(observer: Observer) -> str:
 
 
 def rows(d: Path) -> list[dict]:
-    """The rows of every LOG under d. Raises on an error row."""
-    out = [json.loads(line) for f in d.rglob(LOG) for line in f.read_text().splitlines()]
+    """The rows of every LOG under d, the logs in the order of their paths. Raises on an error row."""
+    out = [json.loads(line) for f in sorted(d.rglob(LOG)) for line in f.read_text().splitlines()]
     if errors := [r["error"] for r in out if r["event"] == "error"]:
         raise RuntimeError(f"{d}: an observer failed: {errors[0]}")
     return out

@@ -1,9 +1,10 @@
-"""The configurations on SWE-EVO (le2025sweevo; github.com/SWE-EVO/SWE-EVO @ 9b83d5a, checked out at SWEEVO). The
+"""The configurations on SWE-EVO (le2025sweevo; github.com/SWE-EVO/SWE-EVO @ 9b83d5a, checked out at SWEEVO: home()). The
 agent runs as one harness session (library.Library.session) in the image of the transition, not under SWE-EVO's agent
 scaffold; grading is SWE-EVO's own unmodified evaluator (SWE-bench/evaluate_instance.py). The problems are the 48
-transitions of the release; there is one seed, SEED, under HARNESS. The code the outcome measures read is the main
-code: the tree without its test files (the main-codebase outcome of chapados2026metrics). `prepare` writes
-output_final/<id>.json, which the evaluator reads and the repository does not ship.
+transitions of the release; there is one seed (cfg sweevo.seed), under the harness of the evaluation. The code the
+outcome measures read is the main code: the tree without its test files (the main-codebase outcome of
+chapados2026metrics). `prepare` writes output_final/<id>.json, which the evaluator reads and the repository does not
+ship.
 
 SWEEVO/.venv is the benchmark's own environment (src/reval/remote/setup.sh): it runs the evaluator and
 sweevo_inner.py (what this module reads from the official code: rows, graded). This module runs under the driver's
@@ -20,7 +21,7 @@ test fails or the patch does not apply), resolution and application.
 ReVal on a transition (see reval.benchmarks.library) never sees the withheld tests of the release: the workspace's
 own tests are the suite the starting release ships. The regression test check runs that suite whole on the patch of
 the session and on the patch ReVal would commit (suite: the official evaluator's eval script with the test patch
-withheld, offline, under CHECK_S, graded by grading.get_logs_eval); a run of the suite that times out or is not graded
+withheld, offline, under timeout(), graded by grading.get_logs_eval); a run of the suite that times out or is not graded
 is no evidence.
 
   python -m reval.benchmarks.sweevo prepare | run --out D | apply --out D | score --out D
@@ -47,11 +48,6 @@ from reval.config import once, path
 from reval.core.scope import is_test
 from reval.harness.base import Sandbox
 
-SWEEVO = path("ext") / "sweevo"  # the checkout of SWE-EVO, the working directory of its evaluator
-INNER = Path(__file__).with_name("sweevo_inner.py").read_text()  # run by the Python of SWEEVO/.venv
-START = path("ext") / "sweevo_start"  # per transition its starting tree; images.json
-HARNESS, SEED = "mini", 0  # the harness and the seed label of the run
-CHECK_S = 1800  # the bound of one run of the eval script: the timeout of SWE-EVO's evaluator
 WORKDIR = "/testbed"  # the image's repository, the agent's workspace
 PYTHON = "/opt/miniconda3/envs/testbed/bin/python"  # the interpreter of the conda environment the release runs in
 PATH_IN = (
@@ -60,6 +56,10 @@ PATH_IN = (
 )
 TRUST = "git config --global --add safe.directory '*'"  # sandbox setup: git trusts the workspace the host owns
 RC = re.compile(r"^pytest exit status: (\d+)$", re.M)  # the line sweevo_inner.spec adds after the test command
+EVALUATOR = "SWE-bench/evaluate_instance.py"  # SWE-EVO's evaluator, in its checkout
+EVALUATOR_TIMEOUT = re.compile(r"^\s*timeout = (\d+)\s*$", re.M)  # the line of EVALUATOR that sets its timeout
+# coreutils timeout(1): "If the command times out, and --preserve-status is not set, then exit with status 124"
+TIMED_OUT = 124
 # swebench.harness.constants.APPLY_PATCH_FAIL, as it appears in the run log of an instance
 APPLY_PATCH_FAIL = ">>>>> Patch Apply Failed"
 
@@ -67,9 +67,27 @@ APPLY_PATCH_FAIL = ">>>>> Patch Apply Failed"
 # ---------- the release ----------
 
 
+def home() -> Path:
+    """The checkout of SWE-EVO on the host (SWEEVO in the module docstring), the working directory of its evaluator."""
+    return path("ext") / "sweevo"
+
+
+def starts() -> Path:
+    """The directory that holds, per transition, its starting tree, and images.json."""
+    return path("ext") / "sweevo_start"
+
+
 def official(*args: object) -> object:
-    """The answer of INNER under SWE-EVO's own environment."""
-    return json.loads(out(SWEEVO / ".venv/bin/python", "-c", INNER, *args, cwd=SWEEVO))
+    """The answer of sweevo_inner.py under SWE-EVO's own environment."""
+    return library.inner(home() / ".venv/bin/python", Path(__file__).with_name("sweevo_inner.py"), home(), *args)
+
+
+@cache
+def timeout() -> int:
+    """The seconds that bound one run of the eval script: the timeout SWE-EVO's evaluator gives the run of an
+    instance, read from its source (the one line EVALUATOR_TIMEOUT matches)."""
+    [seconds] = EVALUATOR_TIMEOUT.findall((home() / EVALUATOR).read_text())
+    return int(seconds)
 
 
 @cache
@@ -90,7 +108,7 @@ def start(iid: str) -> Path:
         out("git", "-c", "safe.directory=*", "-C", tmp, "reset", "-q", "--hard", row["base_commit"])
         shutil.rmtree(tmp / ".git")
 
-    return once(START / iid, make)
+    return once(starts() / iid, make)
 
 
 def checkout(iid: str, dest: Path) -> None:
@@ -118,10 +136,10 @@ def patch(iid: str, c: Path) -> str:
 
 def prepare() -> None:
     """Writes output_final/<id>.json for the evaluator and, per transition, concurrently, pulls the image (the
-    digests are recorded in START/images.json) and extracts the starting tree."""
-    (SWEEVO / "output_final").mkdir(exist_ok=True)  # exist_ok: running prepare again resumes a failed one
+    digests are recorded in starts()/images.json) and extracts the starting tree."""
+    (home() / "output_final").mkdir(exist_ok=True)  # exist_ok: running prepare again resumes a failed one
     for iid, r in rows().items():
-        (SWEEVO / "output_final" / f"{iid}.json").write_text(json.dumps(r["row"]))
+        (home() / "output_final" / f"{iid}.json").write_text(json.dumps(r["row"]))
 
     def one(iid: str) -> tuple[str, list]:
         image = rows()[iid]["row"]["image"]
@@ -129,8 +147,8 @@ def prepare() -> None:
         start(iid)
         return image, json.loads(out("docker", "image", "inspect", "--format", "{{json .RepoDigests}}", image))
 
-    digests = dict(loop.run_all(one, sorted(rows()), len(rows())))
-    (START / "images.json").write_text(json.dumps(digests, indent=1, sort_keys=True))
+    digests = dict(loop.run_all(one, transitions(), len(rows())))
+    (starts() / "images.json").write_text(json.dumps(digests, indent=1, sort_keys=True))
 
 
 # ---------- the workspace's own tests ----------
@@ -139,9 +157,9 @@ def prepare() -> None:
 def suite(iid: str, model_patch: str) -> dict[str, list[str]]:
     """Runs the workspace's own tests on the starting checkout with a patch applied as uncommitted changes (the
     state the evaluator tests): the eval script of the visible suite (sweevo_inner.spec) in the image of the
-    transition, offline, as /bin/bash /eval.sh under the timeout CHECK_S, graded by grading.get_logs_eval
+    transition, offline, as /bin/bash /eval.sh under timeout(), graded by grading.get_logs_eval
     (sweevo_inner.graded). Returns per test id its outcome and the message of its -rA summary line; {} (no evidence)
-    past CHECK_S or when not graded. A script that does not reach its test command raises. GIT_CONFIG_GLOBAL makes git
+    past timeout() or when not graded. A script that does not reach its test command raises. GIT_CONFIG_GLOBAL makes git
     trust the mount the host owns, which it would otherwise refuse as of dubious ownership."""
     r = rows()[iid]
     with tempfile.TemporaryDirectory() as td:
@@ -169,7 +187,7 @@ def suite(iid: str, model_patch: str) -> dict[str, list[str]]:
                 "--entrypoint",
                 "timeout",
                 r["row"]["image"],
-                str(CHECK_S),
+                str(timeout()),
                 "/bin/bash",
                 "/eval.sh",
             ],
@@ -182,7 +200,7 @@ def suite(iid: str, model_patch: str) -> dict[str, list[str]]:
             ["docker", "run", "--rm", "-v", f"{td}:/t", "--entrypoint", "rm", r["row"]["image"], "-rf", "/t/t"],
             capture_output=True,
         )
-        if run.returncode == 124:  # timeout's status; the script's own is its last line's, `:`
+        if run.returncode == TIMED_OUT:  # the script's own status is its last line's, `:`
             return {}
         if not RC.search(log):
             raise RuntimeError(
@@ -205,14 +223,14 @@ def evaluate(iid: str, model_patch: str) -> dict:
     and not resolved. Any other missing report raises."""
     preds = {iid: {"instance_id": iid, "model_name_or_path": "reval", "model_patch": model_patch}}
     run_id = f"reval.{hashlib.sha1(json.dumps(preds, sort_keys=True).encode()).hexdigest()}"
-    d = SWEEVO / "reval_preds" / run_id
+    d = home() / "reval_preds" / run_id
     d.mkdir(parents=True, exist_ok=True)
     (d / "preds.json").write_text(json.dumps(preds, indent=1))
     with library.official(iid):  # the tag of the instance image is fixed per transition and removed afterwards
         subprocess.run(
             [
-                str(SWEEVO / ".venv/bin/python"),
-                "SWE-bench/evaluate_instance.py",
+                str(home() / ".venv/bin/python"),
+                EVALUATOR,
                 "--instance",
                 iid,
                 "--trajectories_path",
@@ -220,9 +238,9 @@ def evaluate(iid: str, model_patch: str) -> dict:
                 "--scaffold",
                 "SWE-agent",
             ],
-            cwd=SWEEVO,
+            cwd=home(),
         )
-    log = SWEEVO / "logs/run_evaluation" / run_id / run_id / iid
+    log = home() / "logs/run_evaluation" / run_id / run_id / iid
     if not (log / "report.json").exists() and APPLY_PATCH_FAIL in (log / "run_instance.log").read_text():
         return {"patch_successfully_applied": False, "resolved": False}
     return json.loads((log / "report.json").read_text())[iid]
@@ -231,9 +249,14 @@ def evaluate(iid: str, model_patch: str) -> dict:
 def prompt(row: dict) -> str:
     """SWE-agent's instance_template, rendered as SWE-agent renders it, with the working directory and the problem
     statement of the release."""
-    config = yaml.safe_load((SWEEVO / "SWE-agent/config/default.yaml").read_text())
+    config = yaml.safe_load((home() / "SWE-agent/config/default.yaml").read_text())
     t = config["agent"]["templates"]["instance_template"]
     return jinja2.Template(t).render(working_dir=WORKDIR, problem_statement=row["problem_statement"])
+
+
+def transitions() -> list[str]:
+    """The instance ids of the transitions, sorted."""
+    return sorted(rows())
 
 
 # ---------- the benchmark ----------
@@ -249,7 +272,15 @@ class Sweevo(library.Library):
         """The image of the transition as root on NET, with the conda environment first on PATH; git trusts the
         workspace the host owns."""
         return Sandbox(
-            rows()[iid]["row"]["image"], box / "ws", WORKDIR, None, library.NET, {"PATH": PATH_IN}, {}, {}, (TRUST,)
+            image=rows()[iid]["row"]["image"],
+            workspace=box / "ws",
+            workdir=WORKDIR,
+            user=None,
+            network=library.NET,
+            env={"PATH": PATH_IN},
+            mounts={},
+            writable={},
+            setup=(TRUST,),
         )
 
     def fill(self, iid: str, ws: Path) -> None:
@@ -292,4 +323,4 @@ class Sweevo(library.Library):
 
 
 if __name__ == "__main__":
-    library.cli("reval.benchmarks.sweevo", Sweevo, lambda: sorted(rows()), prepare, HARNESS, SEED)
+    library.cli("sweevo", Sweevo, transitions, prepare)

@@ -1,8 +1,10 @@
-"""Seeded pairs for the local syntax transformations (lib/check_syntax_transformations.py). SEEDED: (name, rule,
-function, x, y, refused); y is x with one statement rewritten as the rule would write it without checking the rule's
-condition. Where refused, the two programs print different text and the validator must refuse the pair; each such pair
-is followed by its twin without the hazard, which prints the same text and which the validator must accept, so the
-refusal is the hazard's. FROZEN: programs for the exclusion of functions from refactoring."""
+"""Seeded pairs for the local syntax transformations (lib/check_syntax_transformations.py). SEEDED: Pair; `after` is
+`before` with one statement rewritten as the rule would write it without checking the rule's condition. Where refused,
+the two programs print different text and the validator must refuse the pair; each such pair is followed by its twin
+without the hazard, which prints the same text and which the validator must accept, so the refusal is the hazard's.
+FROZEN: programs for the exclusion of functions from refactoring."""
+
+import dataclasses
 
 YES = (
     "class Yes:\n    def __eq__(self, other):\n        return True\n\n    def __ne__(self, other):\n        return True\n\n"
@@ -19,34 +21,42 @@ SPY = (
 )
 
 
-# (name, program): with every function of the program excluded from refactoring the fixed point keeps no
+# name -> program: with every function of the program excluded from refactoring the fixed point keeps no
 # transformation and changes no text; with none excluded it keeps a syntax transformation (a rule applies): a `match`
 # iff the target Python version has it
-FROZEN = [
-    (
-        "a ladder in a def the analyser folds into its frozen parent (a def under an if)",
+FROZEN = {
+    "a ladder in a def the analyser folds into its frozen parent (a def under an if)": (
         "def outer(xs, flag):\n    total = 0\n    if flag:\n        def inner(s):\n            if s == 1:\n"
         '                return "one"\n            elif s == 2:\n                return "two"\n'
         '            return "other"\n        for x in xs:\n            if x > 2:\n                total += x\n'
         "            elif x:\n                total -= 1\n        label = inner(total)\n    else:\n        label = None\n"
-        "    return total, label\n\n\nprint(outer([1, 2, 3], True), outer([], False))\n",
+        "    return total, label\n\n\nprint(outer([1, 2, 3], True), outer([], False))\n"
     ),
-    (
-        "a ladder in a method of a class nested in a frozen function",
+    "a ladder in a method of a class nested in a frozen function": (
         "def build(v):\n    class Box:\n        def kind(self, s):\n            if s == 1:\n                return 'one'\n"
         "            elif s == 2:\n                return 'two'\n            return 'other'\n    return Box().kind(v)\n\n\n"
-        "print(build(1), build(2), build(3))\n",
+        "print(build(1), build(2), build(3))\n"
     ),
-    (
-        "a ladder in a frozen function's own body",
+    "a ladder in a frozen function's own body": (
         "def f(s):\n    if s == 1:\n        return 'one'\n    elif s == 2:\n        return 'two'\n    return 'other'\n\n\n"
-        "print(f(1), f(2), f(3))\n",
+        "print(f(1), f(2), f(3))\n"
     ),
-]
+}
 
 
-def case(name, rule, function, head, x, y, tail, refused):
-    return name, rule, function, head + x + tail, head + y + tail, refused
+@dataclasses.dataclass(frozen=True, slots=True)
+class Pair:
+    name: str
+    rule: str  # the rule of reval.core.syntax the rewriting is written after
+    function: str  # the qualified name of the function that holds the rewritten statement
+    before: str
+    after: str
+    refused: bool  # the two programs print different text, and the validator must refuse the pair
+
+
+def case(name: str, rule: str, function: str, head: str, x: str, y: str, tail: str, refused: bool) -> Pair:
+    """The pair of the programs head + x + tail and head + y + tail."""
+    return Pair(name, rule, function, head + x + tail, head + y + tail, refused)
 
 
 SEEDED = [

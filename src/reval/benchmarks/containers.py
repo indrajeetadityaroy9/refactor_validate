@@ -19,17 +19,26 @@ from pathlib import Path
 
 from reval.config import path
 from reval.harness import base
-from reval.workspace import IGNORE
+from reval.workspace import ignore
 
-CACHE = path("cache")
-# names of tool and environment files that are never part of a workspace's code: SlopCodeBench's snapshot ignore list
-# (reval.workspace.IGNORE) without its one path entry
-SKIP_DIRS = tuple(g.rstrip("/") for g in IGNORE if "/" not in g.rstrip("/"))
 WORKSPACE, VENV = "/w", "/tmp/v"  # in the container: where the workspace is mounted; the venv of the program
 PYTHON = "python"  # the interpreter of the image: it runs the suite script, and the venvs are made from it
-# read once, so that updating the checkout never changes the script of a running process
-SUITE = Path(__file__).with_name("containers_suite.py").read_text()
-POLL = 0.1  # seconds between two passes of a waiter over the slots; no outcome depends on it
+# seconds between two passes of a waiter over the slots: an arbitrary short interval, no outcome depends on it (a
+# waiter holds a slot at most this long after one is free)
+POLL = 0.1
+
+
+def skip_dirs() -> tuple[str, ...]:
+    """The names of tool and environment files that are never part of a workspace's code: SlopCodeBench's snapshot
+    ignore list (reval.workspace.ignore) without its one path entry."""
+    return tuple(g.rstrip("/") for g in ignore() if "/" not in g.rstrip("/"))
+
+
+@functools.cache
+def suite_script() -> str:
+    """The text of containers_suite.py, read once per process, so that updating the checkout never changes the
+    script of a running process."""
+    return Path(__file__).with_name("containers_suite.py").read_text()
 
 
 @contextlib.contextmanager
@@ -38,21 +47,19 @@ def slot() -> Iterator[float]:
     across every process of the evaluation (flock on cache/slots/<i>): at most one container runs per core. Any free
     slot is taken: a waiter tries every slot again each POLL seconds, so it holds one as soon as any holder ends.
     Yields the seconds it waited."""
-    d = CACHE / "slots"
+    d = path("cache") / "slots"
     d.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
     while True:
         for i in range(base.cores()):
             f = open(d / str(i), "w")
-            try:
+            try:  # the pool itself: a slot another container holds is passed over
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 f.close()
                 continue
-            try:
+            with f:  # closing the file releases the slot, however the container ended
                 yield time.monotonic() - t0
-            finally:
-                f.close()
             return
         time.sleep(POLL)
 
@@ -86,14 +93,15 @@ def suite(
     snapshot: Path, image: str, assets: Mapping[str, str], packages: Sequence[str], timeout: float
 ) -> tuple[dict[str, list], float]:
     """Runs the tests a snapshot holds, found by its own discovery (containers_suite.py): one container of the
-    benchmark's image in a core slot, on a fresh copy of snapshot without SKIP_DIRS, each test bounded by timeout, the
+    benchmark's image in a core slot, on a fresh copy of snapshot without skip_dirs(), each test bounded by timeout, the
     problem's static data (assets: workspace path -> host directory) mounted read-only as the agent's session saw it,
     with a persistent uv cache that this user creates. Returns ({test: [outcome, message]}, the seconds its container
     waited for a slot)."""
-    (uv := CACHE / "uv").mkdir(parents=True, exist_ok=True)
+    uv = path("cache") / "uv"
+    uv.mkdir(parents=True, exist_ok=True)
     with slot() as wait, tempfile.TemporaryDirectory() as td:
         w = Path(td) / "w"
-        shutil.copytree(snapshot, w, ignore=shutil.ignore_patterns(*SKIP_DIRS))
+        shutil.copytree(snapshot, w, ignore=shutil.ignore_patterns(*skip_dirs()))
         mounts = []
         for name, host in assets.items():
             (w / name).mkdir(parents=True, exist_ok=True)
@@ -121,7 +129,7 @@ def suite(
                 PYTHON,
                 image,
                 "-c",
-                SUITE,
+                suite_script(),
                 spec,
             ],
             capture_output=True,

@@ -46,7 +46,9 @@ class HarnessAgent(Agent):
     """SlopCodeBench's Agent over a harness of this package: its run is one fresh harness session in a sandbox built
     from SlopCodeBench's session, with its files in the session dir `out`."""
 
-    def __init__(self, harness: base.Harness, problem: str, observers: Sequence[str], cache_key: str, out: Path):
+    def __init__(
+        self, harness: base.Harness, problem: str, observers: Sequence[str], cache_key: str, out: Path
+    ) -> None:
         limits = AgentCostLimits(**base.limits(harness.name)["cost_limits"])
         super().__init__(harness.name, problem, limits, None, False)
         self.harness, self.observers, self.cache_key = harness, observers, cache_key
@@ -61,9 +63,12 @@ class HarnessAgent(Agent):
         self.session = session
 
     def run(self, task: str) -> None:
+        # Rule of the experiment: a session that fails is an infrastructure failure and its checkpoint is never
+        # graded. SlopCodeBench's run_checkpoint would record the exception as the agent's error and go on to
+        # evaluate, so it is kept here and main raises it again.
         try:
             self.session_run(task)
-        except Exception as e:  # run_checkpoint would record it as the agent's error; main raises it again
+        except Exception as e:
             self.failure = e
             raise
 

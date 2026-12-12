@@ -29,28 +29,36 @@ from slop_code.execution.docker_runtime import DockerEnvironmentSpec, build_base
 from reval.config import cfg, path
 from reval.core import analyser
 
-SCB = path("scb", "root")
-PYTHON = path("scb", "python")  # the Python of SlopCodeBench's environment, which runs a checkpoint (run)
 # what SlopCodeBench's evaluation writes (CorrectnessResults.save, save_quality_metrics); a local state does not
 # inherit it
 EVALUATION = (EVALUATION_FILENAME, "evaluation", QUALITY_DIR)
+
+
+def scb() -> Path:
+    """The directory of SlopCodeBench on the host (cfg scb.root): repo/, problems/ and its environment."""
+    return path("scb", "root")
 
 
 @functools.cache
 def pinned() -> None:
     """Raises unless ReVal's analyser is the scb-check version that SlopCodeBench's metric driver pins
     (SCB_CHECK_VERSION in its source): the cost ReVal lowers is then the cost the benchmark's scores come from."""
-    driver = (SCB / "repo/src/slop_code/metrics/checkpoint/driver.py").read_text()
+    driver = (scb() / "repo/src/slop_code/metrics/checkpoint/driver.py").read_text()
     if (pin := re.search(r'^SCB_CHECK_VERSION = "(.+)"$', driver, re.M)[1]) != analyser.ANALYSER_VERSION:
         raise RuntimeError(
             f"SlopCodeBench's metric driver pins scb-check {pin}, ReVal's analyser is scb-check "
             f"{analyser.ANALYSER_VERSION}"
         )
+    if SNAPSHOT_DIR_NAME != analyser.SNAPSHOT_DIR_NAME:
+        raise RuntimeError(
+            f"SlopCodeBench names a checkpoint's snapshot directory {SNAPSHOT_DIR_NAME!r}, ReVal's analyser "
+            f"{analyser.SNAPSHOT_DIR_NAME!r}"
+        )
 
 
 @functools.cache
 def problem_config(p: str) -> ProblemConfig:
-    return ProblemConfig.from_yaml(SCB / "problems" / p)
+    return ProblemConfig.from_yaml(scb() / "problems" / p)
 
 
 def T_of(p: str) -> int:
@@ -61,7 +69,7 @@ def T_of(p: str) -> int:
 def assets(p: str) -> dict[str, str]:
     """The static data directories of problem p: their path in the workspace (as the specification names them) ->
     the host directory."""
-    return {a.path: str(SCB / "problems" / p / a.path) for a in problem_config(p).static_assets.values()}
+    return {a.path: str(scb() / "problems" / p / a.path) for a in problem_config(p).static_assets.values()}
 
 
 def timeout(p: str, t: int) -> float:
@@ -90,7 +98,7 @@ def image() -> str:
 
 def template(prompt: str) -> str:
     """SlopCodeBench's prompt template named prompt."""
-    return (SCB / "repo/configs/prompts" / f"{prompt}.jinja").read_text()
+    return (scb() / "repo/configs/prompts" / f"{prompt}.jinja").read_text()
 
 
 def snapshot(c: Path) -> Path:
@@ -107,7 +115,8 @@ def run(
 ) -> None:
     """Runs checkpoint t of p into checkpoint dir out (kept if it exists) in one fresh agent session from snapshot
     dir start (None: the empty workspace), with the observer URLs, under SlopCodeBench's prompt template `prompt`. Its
-    model calls carry the prompt-cache key cache_key (its trajectory's). Raises on any failure (see <out>.log)."""
+    model calls carry the prompt-cache key cache_key (its trajectory's). The checkpoint runs under the Python of
+    SlopCodeBench's environment (cfg scb.python). Raises on any failure (see <out>.log)."""
     if out.exists():
         return
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -129,7 +138,7 @@ def run(
     log = out.with_name(f"{out.name}.log")
     with log.open("a") as f:
         rc = subprocess.run(
-            [PYTHON, "-m", "reval.benchmarks.scb.agent", spec], stdout=f, stderr=subprocess.STDOUT
+            [path("scb", "python"), "-m", "reval.benchmarks.scb.agent", spec], stdout=f, stderr=subprocess.STDOUT
         ).returncode
     if rc:
         raise RuntimeError(f"{out}: checkpoint {t} of {p} failed (infrastructure), see {log}")
@@ -156,7 +165,7 @@ def evaluate(p: str, t: int, c: Path) -> None:
     shutil.rmtree(tmp, ignore_errors=True)
     pc = problem_config(p)
     evaluate_agent_snapshot(pc.checkpoints[f"checkpoint_{t}"], tmp, snapshot(c), pc, environment())
-    for e in sorted(tmp.iterdir(), key=lambda e: e.name == EVALUATION_FILENAME):
+    for e in sorted(tmp.iterdir(), key=lambda e: (e.name == EVALUATION_FILENAME, e.name)):
         shutil.rmtree(c / e.name, ignore_errors=True)
         e.replace(c / e.name)
     tmp.rmdir()

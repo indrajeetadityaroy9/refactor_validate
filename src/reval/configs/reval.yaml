@@ -20,6 +20,21 @@ scb:                              # SlopCodeBench: SprocketLab/slop-code-bench d
   prompt: just-solve              # the prompt template of every configuration but anti_slop
   # the Python of every entry point of this package and of SlopCodeBench's checkpoint runs
   python: scb/venv312/bin/python
+  # The registered runs (reval.benchmarks.scb.loop). split, inspected: the problems, a split of split_file, with or
+  # without those of inspected_file. seed: the label of the one trajectory per problem and configuration (s<seed> in
+  # its path and in its prompt-cache key); no random choice reads it: the seed of the schedule is in the
+  # protocol.json of the run dir. checkpoints: the cap on the length of a trajectory (null: every checkpoint).
+  runs:
+    # the paper's SlopCodeBench evaluation: the nine test problems outside inspected_file, every checkpoint
+    primary: {split: test, inspected: false, seed: 1, checkpoints: null}
+    # the development run: the six development problems, their first three checkpoints. The 18 snapshots of its
+    # unmodified agent (s0/just_solve/checkpoint_<t>/snapshot) are those the verification suite reads; the defaults
+    # PROBLEMS, CHECKPOINTS and SNAPSHOT_LAYOUT of verification/run_all.sh name them.
+    dev: {split: dev, inspected: true, seed: 0, checkpoints: 3}
+
+# The library benchmarks (reval.benchmarks.commit0, reval.benchmarks.sweevo): the seed label of their one run.
+commit0: {seed: 1}
+sweevo: {seed: 0}
 
 uv: bin/uv                        # installed by src/reval/remote/setup.sh
 # uv: the test containers' uv cache; slots: the core slots; locks: reval.config.once; litellm: reval.config.registry
@@ -28,7 +43,8 @@ cache: cache
 ext: ext
 # in the checkout: SlopCodeBench's problems and their split
 split_file: data/splits/scbench.tsv
-# in the checkout: the test problems whose hidden test results were seen during development (the sensitivity set)
+# in the checkout: the problems whose hidden test results were seen during development; the test problems among them
+# are excluded from the evaluation (scb.runs.primary)
 inspected_file: data/splits/inspected_problems.tsv
 
 # The model endpoint: an OpenAI-compatible chat completions API, which the evaluation requires and does not provide.
@@ -43,9 +59,8 @@ endpoint:
   model: gpt-6.2-sol              # the one model of every session and of every baseline's own calls
   effort: medium                  # the reasoning effort of every model call
   key_env: OPENAI_API_KEY         # the environment variable that holds the API key; no key is kept in a file
-  # $ per token: the provider's list price of the model (uncached input, cached input, output)
-  price: {uncached: 2.0e-6, cached: 1.0e-7, output: 1.0e-5}
 
+harness: mini                     # the harness of every run: a key of harnesses
 harnesses:                        # reval.harness.<name>, installed by `python -m reval.harness.base <name>`
   mini:                           # mini-swe-agent, running on the host and acting in the sandbox (its venv: ext/mini)
     # SlopCodeBench's lock has 1.14.2 (text-based actions, its own agent loop); 2.4.6 was the current release, with

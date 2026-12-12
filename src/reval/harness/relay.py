@@ -12,8 +12,11 @@ import traceback
 import urllib.request
 
 
-def post(url, harness, event, log):
-    """The context the observer returns for event (None when it has nothing to say)."""
+def post(url: str, harness: str, event: dict, log: str) -> str | None:
+    """The context the observer at url returns for event (None when it has nothing to say); log is the path of the
+    session's observer log."""
+    # Rule of the experiment: an observer that fails, or cannot be reached, is an infrastructure failure of the
+    # session. It is recorded as an "error" row of the session's log and raised, so the session is never graded.
     try:
         request = urllib.request.Request(
             url,
@@ -38,17 +41,17 @@ class Attached:
     (removed under the run) is an infrastructure failure, never an observation: without this check the agent would
     keep calling the model after every failed command until its step limit."""
 
-    def __init__(self, container, **kwargs):
+    def __init__(self, container: str, **kwargs: object) -> None:
         self.container = container
         super().__init__(**kwargs)
 
-    def _start_container(self):
+    def _start_container(self) -> None:
         self.container_id = self.container
 
-    def cleanup(self):
+    def cleanup(self) -> None:
         pass
 
-    def execute(self, *args, **kwargs):
+    def execute(self, *args: object, **kwargs: object) -> dict:
         out = super().execute(*args, **kwargs)
         if "No such container: " + self.container in out.get("output", ""):
             raise RuntimeError("the session's container " + self.container + " is gone")

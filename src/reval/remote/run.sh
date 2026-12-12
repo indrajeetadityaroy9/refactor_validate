@@ -5,16 +5,14 @@
 # variable that endpoint.key_env in reval.yaml names. ROOT is the configured root (root in
 # src/reval/configs/reval.yaml); the directory of a run is ROOT/runs/<run>, and it holds the run's protocol.json before
 # the run starts.
-#   run.sh <run>     a SlopCodeBench run (RUNS of reval.benchmarks.scb.loop: primary, sensitivity, dev), then its
+#   run.sh <run>     a SlopCodeBench run (scb.runs in reval.yaml: primary, dev), then its
 #                    rows.jsonl. Invoked again, it skips the completed sessions and stops at a session whose last
 #                    attempt failed; RETRY=1 run.sh <run> attempts those again (reval.benchmarks.scb.loop.cell)
 #   run.sh commit0   Commit0 lite (reval.benchmarks.commit0), graded by `commit0 evaluate`
 #   run.sh sweevo    the transitions of SWE-EVO (reval.benchmarks.sweevo), graded by its evaluator. For each of the
 #                    two: the sessions of the baselines (resumed as a SlopCodeBench run), ReVal applied to each of
-#                    them, rows.jsonl, then the report and tables of reval.evaluate,
-#                    ROOT/out/<run>_{report.json,tables.md}
-#   run.sh report    reval.evaluate over the primary run and, once it has been run, the sensitivity run:
-#                    ROOT/out/scb_{report.json,tables.md}
+#                    them, then rows.jsonl
+#   run.sh report    the paper's numbers from the three runs (reval.evaluate): ROOT/out/numbers.tex, tables.md
 # Any failure fails the run.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
@@ -35,17 +33,15 @@ library() {  # the adapter runs under the driver's Python and calls the benchmar
   $PY -m reval.benchmarks.$1 run --out $R/$1 ${RETRY:+--retry}
   $PY -m reval.benchmarks.$1 apply --out $R/$1
   $PY -m reval.benchmarks.$1 score --out $R/$1
-  mkdir -p $ROOT/out
-  $PY -m reval.evaluate $R/$1 --out $ROOT/out/$1_report.json --tables $ROOT/out/$1_tables.md
 }
 report() {
   mkdir -p $ROOT/out
-  $PY -m reval.evaluate $R/primary $(test -f $R/sensitivity/rows.jsonl && echo $R/sensitivity) \
-    --out $ROOT/out/scb_report.json --tables $ROOT/out/scb_tables.md
+  $PY -m reval.evaluate --scb $R/primary --commit0 $R/commit0 --sweevo $R/sweevo \
+    --out $ROOT/out/numbers.tex --tables $ROOT/out/tables.md
 }
 
 case $1 in
-primary|sensitivity|dev) run "$1" ;;
+primary|dev) run "$1" ;;
 commit0|sweevo) library "$1" ;;
 report) report ;;
 esac

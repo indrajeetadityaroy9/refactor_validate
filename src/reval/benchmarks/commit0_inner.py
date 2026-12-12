@@ -5,12 +5,15 @@ benchmark's official code, as one JSON document.
   python -c <this file> facts <dataset> <split> <revision>
   python -c <this file> head <dataset>
   python -c <this file> patch <repo dir> <old commit> <new commit>
+  python -c <this file> timeout
 """
 
+import inspect
 import json
 import sys
 
 import git
+from commit0 import cli
 from commit0.harness.constants import RUN_PYTEST_LOG_DIR, SPLIT
 from commit0.harness.get_pytest_ids import main as get_tests
 from commit0.harness.spec import make_spec
@@ -53,5 +56,11 @@ def patch(repo: str, old: str, new: str) -> str:
     return generate_patch_between_commits(git.Repo(repo), old, new)
 
 
+def timeout() -> int:
+    """The default of the --timeout option of `commit0 evaluate`: the seconds that bound an evaluation."""
+    return inspect.signature(cli.evaluate).parameters["timeout"].default.default
+
+
 if __name__ == "__main__":
-    json.dump({"facts": facts, "head": head, "patch": patch}[sys.argv[1]](*sys.argv[2:]), sys.stdout)
+    answer = {"facts": facts, "head": head, "patch": patch, "timeout": timeout}[sys.argv[1]]
+    json.dump(answer(*sys.argv[2:]), sys.stdout)

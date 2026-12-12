@@ -1,10 +1,22 @@
 """Generators for extractions of fragments that hold a yield (lib/check_seeded_programs.py). GENERATORS: name -> a
 program whose gen(log, n) yields inside a try/finally, uses the values sent to it, is closed or thrown into in the
-middle of the fragment, or ends with a return. DRIVES: the step scripts run on the program before and after (next,
-send v, throw E, close); every outcome and the log are compared."""
+middle of the fragment, or ends with a return. DRIVES: the step scripts run on gen(log, N) of the program before and
+after (next, send v, throw E, close); every outcome and the log are compared."""
 
-GENERATORS = {}
-GENERATORS["try_finally"] = """
+import dataclasses
+
+N = 9  # the n every drive gives the generator
+RUN = """
+
+def run(n):
+    return list(gen([], n))
+
+
+if __name__ == "__main__":
+    print(run(3))
+"""
+BODIES = {}
+BODIES["try_finally"] = """
 def gen(log, n):
     log.append("start")
     try:
@@ -21,7 +33,7 @@ def gen(log, n):
     log.append("after")
     return "done"
 """
-GENERATORS["send_used"] = """
+BODIES["send_used"] = """
 def gen(log, n):
     acc = 0
     for i in range(n):
@@ -36,7 +48,7 @@ def gen(log, n):
     log.append(("end", acc))
     return acc
 """
-GENERATORS["throw_mid"] = """
+BODIES["throw_mid"] = """
 def gen(log, n):
     i = 0
     while i < n:
@@ -53,7 +65,7 @@ def gen(log, n):
     log.append("out")
     return i
 """
-GENERATORS["return_in_region"] = """
+BODIES["return_in_region"] = """
 def gen(log, n):
     total = 0
     for i in range(n):
@@ -67,7 +79,7 @@ def gen(log, n):
     log.append("late")
     return ("late", total)
 """
-GENERATORS["close_mid"] = """
+BODIES["close_mid"] = """
 def gen(log, n):
     log.append("open")
     try:
@@ -84,21 +96,30 @@ def gen(log, n):
     finally:
         log.append("closed")
 """
-for name in GENERATORS:
-    GENERATORS[name] += """
-
-def run(n):
-    return list(gen([], n))
+GENERATORS = {name: body + RUN for name, body in BODIES.items()}
 
 
-if __name__ == "__main__":
-    print(run(3))
-"""
+@dataclasses.dataclass(frozen=True, slots=True)
+class Step:
+    op: str  # next, send, throw or close
+    argument: object = None  # the value sent, or the name of the exception class thrown
+
+
+NEXT, CLOSE = Step("next"), Step("close")
 DRIVES = [
-    [("next",)] * 12,
-    [("next",), ("send", 2), ("send", 3), ("send", None), ("send", 5), ("send", 1), ("send", 7), ("next",)],
-    [("next",), ("next",), ("close",), ("next",)],
-    [("next",), ("throw", "ValueError"), ("next",), ("throw", "TypeError"), ("next",)],
-    [("next",), ("send", "boom"), ("next",)],
-    [("next",), ("next",), ("throw", "GeneratorExit"), ("next",)],
+    [NEXT] * 12,
+    [
+        NEXT,
+        Step("send", 2),
+        Step("send", 3),
+        Step("send", None),
+        Step("send", 5),
+        Step("send", 1),
+        Step("send", 7),
+        NEXT,
+    ],
+    [NEXT, NEXT, CLOSE, NEXT],
+    [NEXT, Step("throw", "ValueError"), NEXT, Step("throw", "TypeError"), NEXT],
+    [NEXT, Step("send", "boom"), NEXT],
+    [NEXT, NEXT, Step("throw", "GeneratorExit"), NEXT],
 ]

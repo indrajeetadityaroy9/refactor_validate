@@ -179,21 +179,25 @@ The texts of the refusals are recorded data and keep the labels and words of an 
 """
 
 import ast
+import collections
+import dataclasses
 import dis
 import functools
 import itertools
 import symtable
-from collections.abc import Callable
+import types
+import typing
+from collections.abc import Callable, Iterator
 
 FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
 LOOPS = (ast.For, ast.AsyncFor, ast.While)
 JUMPS = (ast.Continue, ast.Break, ast.Return)
 # The language's reflection primitives, as identifiers wherever a file names them (a name, an attribute, a keyword, an
 # import, the literal name of a LOOKUPS call). FRAMES walk the live stack or a traceback frame by frame, or have the
-# interpreter call the program per frame, as the standard library documents them:
+# interpreter call the program per frame. Each group is one documented interface of Python 3.12:
 FRAMES = frozenset(
     {
-        # sys: the stack of this thread and of every thread, the trace and profile hooks
+        # library reference, `sys`: the stack of this thread and of every thread, the trace and profile hooks
         "_getframe",
         "_getframemodulename",
         "_current_frames",
@@ -202,16 +206,17 @@ FRAMES = frozenset(
         "call_tracing",
         "_settraceallthreads",
         "_setprofileallthreads",
-        # threading: the same hooks for the threads it starts
+        # library reference, `threading`: the same hooks for the threads it starts
         "settrace_all_threads",
         "setprofile_all_threads",
-        # inspect: the frames of the stack and of a traceback (its stack and trace are OF's)
+        # library reference, `inspect`, "The interpreter stack", and getargvalues of its "Classes and functions": the
+        # frames of the stack and of a traceback (its stack and trace are OF's)
         "currentframe",
         "getouterframes",
         "getinnerframes",
         "getframeinfo",
         "getargvalues",
-        # traceback: the live stack, and a traceback as one entry per frame
+        # library reference, `traceback`: the live stack, and a traceback as one entry per frame
         "extract_stack",
         "format_stack",
         "print_stack",
@@ -222,7 +227,8 @@ FRAMES = frozenset(
         "walk_tb",
         "StackSummary",
         "TracebackException",
-        # the attributes of a frame, of a traceback, and of a generator that lead to a frame
+        # language reference, data model, "Frame objects" and "Traceback objects"; `inspect`, "Types and members"
+        # (generator): the attributes of a frame, of a traceback, and of a generator that lead to a frame
         "f_back",
         "f_code",
         "f_locals",
@@ -231,39 +237,51 @@ FRAMES = frozenset(
         "tb_next",
         "gi_frame",
         "gi_yieldfrom",
-        # the builtin and the hook that enter the debugger where they stand
+        # library reference, built-in functions and `sys`: the builtin and the hook that enter the debugger where
+        # they stand
         "breakpoint",
         "breakpointhook",
-        # ctypes: the interpreter's C interface, which has all of the above
+        # library reference, `ctypes`: the interpreter's C interface, which has all of the above
         "pythonapi",
     }
 )
-# CODE read a function's code object, cells or source text (with every `co_` attribute of a code object): the
-# attributes of a function and of a generator, and inspect's readers of source and of the locals of a suspended frame
+# CODE read a function's code object, cells or source text (with every `co_` attribute of a code object: language
+# reference, data model, "Code objects"):
 CODE = frozenset(
     {
+        # language reference, data model, "Callable types" (the special attributes of a function): its code object
+        # and its cells
         "__code__",
         "__closure__",
+        # library reference, `inspect`, "Types and members" (generator): its code object
         "gi_code",
+        # library reference, `inspect`, "Retrieving source code": the source text of an object
         "getsource",
         "getsourcelines",
+        "getcomments",
+        # `inspect.__all__`, not in the library reference: the readers of source text the three above are made of
         "findsource",
         "getblock",
-        "getcomments",
+        # library reference, `inspect`, "Classes and functions": the cells of a function, by name
         "getclosurevars",
+        # library reference, `inspect`, "Current state of generators, coroutines, and asynchronous generators": the
+        # locals of a suspended frame
         "getgeneratorlocals",
         "getcoroutinelocals",
         "getasyncgenlocals",
     }
 )
 # modules whose readers of frames and code have names a program may use for its own: counted as the module's members
-# (None: every member). inspect and sys by member; dis (code objects); and the library reference's debugging and
-# profiling modules, each of which traces, profiles or walks the stack: bdb, pdb, faulthandler, profile, cProfile,
-# pstats, trace, tracemalloc (timeit, of that chapter, only times)
+# (None: every member)
 OF = {
+    # library reference, `inspect`, "The interpreter stack": the frames of the stack and of the exception handled
     "inspect": frozenset({"stack", "trace"}),
+    # library reference, `sys.monitoring`: execution event monitoring
     "sys": frozenset({"monitoring"}),
+    # library reference, `dis`: the disassembler of code objects
     "dis": None,
+    # library reference, "Debugging and Profiling", each of which traces, profiles or walks the stack (timeit, of
+    # that chapter, only times)
     "bdb": None,
     "pdb": None,
     "faulthandler": None,
@@ -274,11 +292,14 @@ OF = {
     "tracemalloc": None,
 }
 # the name by which a call names a frame above it: a keyword, a key of a dict display unpacked into the call, and
-# positionally the third parameter of WARN. Up to NEAR it names the frame of the function it stands in or of that
-# function's caller, in the file where that code stands: a fragment holding it is not extracted, and no extraction
-# elsewhere displaces that frame. Named any other way (a deeper literal, a computed level, a parameter, a string) it
-# counts as a primitive of the program, like one of FRAMES
-LEVEL, NEAR, WARN = "stacklevel", 2, "warnings.warn"
+# positionally the parameter of WARN at LEVEL_AT, by its documented signature `warn(message, category=None,
+# stacklevel=1, ...)`. By the same documentation level 1 is the function calling `warn` and 2 its caller: up to NEAR
+# it names the frame of the function it stands in or of that function's caller, in the file where that code stands: a
+# fragment holding it is not extracted, and no extraction elsewhere displaces that frame. Named any other way (a
+# deeper literal, a computed level, a parameter, a string) it counts as a primitive of the program, like one of FRAMES
+LEVEL, WARN = "stacklevel", "warnings.warn"
+LEVEL_AT = 2  # the index of `stacklevel` among warn's positional parameters
+NEAR = 2  # the deepest level that names no frame an extraction displaces
 OWN = frozenset({"locals", "eval", "exec"})  # read the locals of the function they stand in
 BARE = frozenset({"vars", "dir"})  # read them when called without a first positional argument
 ELIDED = "-"  # in a dotted name, the parts left out: no identifier
@@ -301,6 +322,24 @@ SENTINEL, PACK = "__cmc_sentinel__", "__cmc_args__"
 # types.coroutine makes of a generator function one that may delegate to an awaitable (CO_ITERABLE_COROUTINE, set on
 # its code object in place): the `yield from` of a plain extracted function may not
 ITERABLE = "coroutine"
+KIND = {ast.Continue: "cont", ast.Break: "brk", ast.Return: "ret"}
+STORES = ("STORE_FAST", "DELETE_FAST", "STORE_DEREF", "DELETE_DEREF")
+CLEARS = "LOAD_FAST_AND_CLEAR"  # saves the function's value of a variable of the comprehension inlined at its span
+SCOPED = ("LOAD_NAME", "LOAD_FROM_DICT_OR_GLOBALS")  # a name load that a class body or exec scope may answer
+YIELDS = (ast.Yield, ast.YieldFrom)
+GUARDS = (ast.Try, ast.TryStar, ast.With, ast.AsyncWith)  # the statements that act on an exception passing them
+SCOPED_BY = (*FUNCS, ast.Lambda, ast.ClassDef)  # the nodes that are the scope of what they hold
+CALL_SITES = (ast.Expr, ast.Assign, ast.Return)  # the statements a call site may be
+
+
+class _Transformation(typing.Protocol):
+    """What the validator reads of a transformation (refactor.Transformation, which this file does not import)."""
+
+    kind: str
+    path: str
+    unit: str
+    helper: str | None
+    rule: str | None
 
 
 def _words(s: str) -> list[str]:
@@ -313,9 +352,9 @@ def _vocabulary(text: str) -> frozenset[str]:
     return frozenset(_words(text))
 
 
-def _mentions(tree: ast.AST, strings: bool = True) -> tuple[list[str], list[str]]:
+def _mentions(tree: ast.AST) -> tuple[list[str], list[str]]:
     """(every identifier tree mentions: names, attributes, parameters, defs, imports, keywords, declarations, pattern
-    and handler bindings; the words of its strings, when `strings`)."""
+    and handler bindings; the words of its strings)."""
     out, words = [], []
     for n in ast.walk(tree):
         for f in ("id", "attr", "arg", "name", "asname", "module", "rest"):
@@ -325,38 +364,67 @@ def _mentions(tree: ast.AST, strings: bool = True) -> tuple[list[str], list[str]
             out += n.names
         elif isinstance(n, ast.MatchMapping | ast.MatchClass):
             out += getattr(n, "kwd_attrs", [])
-        elif strings and isinstance(n, ast.Constant) and isinstance(n.value, str | bytes):
+        elif isinstance(n, ast.Constant) and isinstance(n.value, str | bytes):
             words += _words(n.value if isinstance(n.value, str) else n.value.decode("latin-1"))
     return out, words
 
 
-def _idents(tree: ast.AST, strings: bool = True) -> list[str]:
-    """Every identifier tree mentions and (strings) the words of its strings (_mentions), in no order."""
-    out, words = _mentions(tree, strings)
+def _idents(tree: ast.AST) -> list[str]:
+    """Every identifier tree mentions and the words of its strings (_mentions), in no order."""
+    out, words = _mentions(tree)
     return out + words
 
 
-@functools.lru_cache(maxsize=2)
-def _parsed(text: str) -> ast.Module:
-    """text's tree, shared by the readers of one text: never changed."""
-    return ast.parse(text)
+@dataclasses.dataclass(frozen=True, slots=True)
+class _Scan:
+    """What a file's text mentions (_mentions): its identifiers, the words of its strings, and how many of its
+    identifiers are LEVEL."""
+
+    named: frozenset[str]
+    words: frozenset[str]
+    levels: int
+
+    def holds(self, name: str) -> bool:
+        """The file mentions name, as an identifier or in a string."""
+        return name in self.named or name in self.words
 
 
-@functools.lru_cache(maxsize=2)
-def _identified(text: str) -> tuple[list[str], list[str]]:
-    """_mentions of a file's text, read once for the readers of one text."""
-    return _mentions(_parsed(text))
+@functools.cache
+def _scan(text: str) -> _Scan:
+    """The _Scan of a file's text, read once per text. SyntaxError when text is no program of this interpreter."""
+    out, words = _mentions(ast.parse(text))
+    return _Scan(frozenset(out), frozenset(words), out.count(LEVEL))
 
 
-def _all_codes(co: object) -> list:
+@functools.cache
+def _reached(text: str) -> frozenset[str]:
+    """The words by which a file reaches into another's namespace: its attributes, imports and strings."""
+    out: set[str] = set()
+    for n in ast.walk(ast.parse(text)):
+        if isinstance(n, ast.Attribute):
+            out.add(n.attr)
+        elif isinstance(n, ast.alias):
+            out.update(n.name.split("."))
+            if n.asname is not None:
+                out.add(n.asname)
+        elif isinstance(n, ast.Constant) and isinstance(n.value, str):
+            out.update(_words(n.value))
+    return frozenset(out)
+
+
+def _all_codes(co: types.CodeType) -> list[types.CodeType]:
     return [co] + [x for c in co.co_consts if hasattr(c, "co_code") for x in _all_codes(c)]
+
+
+def _text(a: ast.AST | None) -> str | None:
+    """The string a literal a is, None for any other node."""
+    return a.value if isinstance(a, ast.Constant) and isinstance(a.value, str) else None
 
 
 def _literal(n: ast.AST) -> str | None:
     """The literal name of a LOOKUPS call n; None for any other node, and for a computed name."""
     named = isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in LOOKUPS and len(n.args) > 1
-    key = n.args[1] if named else None
-    return key.value if isinstance(key, ast.Constant) and isinstance(key.value, str) else None
+    return _text(n.args[1]) if named else None
 
 
 def _member(m: str, member: str) -> bool:
@@ -410,12 +478,10 @@ def _names(nodes: list[ast.AST]) -> dict[str, set[str]]:
         for n in nodes
         if isinstance(n, ast.Subscript) or (isinstance(n, ast.Call) and n.args)
     ]
-    roots = {m for ms in bound.values() for m in ms} | {
-        w
-        for k in keys
-        if isinstance(k, ast.Constant) and isinstance(k.value, str)
-        for w in (k.value, k.value.split(".")[0])
-    }
+    roots = {m for ms in bound.values() for m in ms}
+    for k in keys:
+        if (key := _text(k)) is not None:
+            roots |= {key, key.split(".")[0]}
 
     def shorten(m: str) -> str:
         if m.endswith(SPACE):
@@ -429,24 +495,21 @@ def _names(nodes: list[ast.AST]) -> dict[str, set[str]]:
     while grew:
         grew = False
         for name, value in gives:
-            if (
-                not (new := _stands(value, bound)) <= (old := bound.setdefault(name, set()))
-                and not (new := set(map(shorten, new))) <= old
-            ):
+            new = _stands(value, bound)
+            old = bound.setdefault(name, set())
+            if new <= old:
+                continue
+            new = set(map(shorten, new))
+            if not new <= old:
                 old |= new
                 grew = True
     return bound
 
 
-@functools.lru_cache(maxsize=1024)
+@functools.cache
 def names_of(text: str) -> dict[str, set[str]]:
     """_names of a file's text, read once per text."""
     return _names(list(ast.walk(ast.parse(text))))
-
-
-def _text(a: ast.AST) -> str | None:
-    """The string a literal a is, None for any other node."""
-    return a.value if isinstance(a, ast.Constant) and isinstance(a.value, str) else None
 
 
 def _space(ms: set[str]) -> set[str]:
@@ -461,13 +524,12 @@ def _stands(n: ast.AST, bound: dict[str, set[str]]) -> set[str]:
     stands for the module and, under its own name (the module's and SPACE), for the mapping: its lookups by a literal
     key (LOOKUPS_OF), and those of `sys.modules`, are the subscript; the file's own namespace (a call of HERE) is the
     mapping SPACE alone names, and its member by a literal name is what that name stands for."""
-    text = _text
     if isinstance(n, ast.Name):
         return bound.get(n.id, set())
     if isinstance(n, ast.Attribute):
         base = _stands(n.value, bound)
         return _space(base) if n.attr == "__dict__" else {_member_of(m, n.attr) for m in base if not m.endswith(SPACE)}
-    if isinstance(n, ast.Subscript) and (key := text(n.slice)) is not None:
+    if isinstance(n, ast.Subscript) and (key := _text(n.slice)) is not None:
         base = _stands(n.value, bound)
         return {key if m == LOADED else _member_of(m, key) for m in base if not m.endswith(SPACE)} | (
             bound.get(key, set()) if SPACE in base else set()
@@ -477,7 +539,7 @@ def _stands(n: ast.AST, bound: dict[str, set[str]]) -> set[str]:
         and n.args
         and isinstance(n.func, ast.Attribute)
         and n.func.attr in LOOKUPS_OF
-        and (key := text(n.args[0])) is not None
+        and (key := _text(n.args[0])) is not None
     ):
         base = _stands(n.func.value, bound)
         if looked := {
@@ -489,12 +551,12 @@ def _stands(n: ast.AST, bound: dict[str, set[str]]) -> set[str]:
     if isinstance(n, ast.Call) and not n.args and not n.keywords and f"{BUILTINS}.{HERE}" in _stands(n.func, bound):
         return {SPACE}
     if isinstance(n, ast.Call) and n.args and (f := _stands(n.func, bound)):
-        key = text(n.args[0])
+        key = _text(n.args[0])
         if f & IMPORTERS and key is not None:
             return {key, key.split(".")[0]}
         if f"{BUILTINS}.vars" in f:
             return _space(_stands(n.args[0], bound))
-        if f"{BUILTINS}.getattr" in f and len(n.args) > 1 and (key := text(n.args[1])) is not None:
+        if f"{BUILTINS}.getattr" in f and len(n.args) > 1 and (key := _text(n.args[1])) is not None:
             return (
                 _space(_stands(n.args[0], bound))
                 if key == "__dict__"
@@ -523,8 +585,8 @@ def reads_own(nodes: list[ast.AST], bound: dict[str, set[str]]) -> bool:
 def levels(nodes: list[ast.AST], bound: dict[str, set[str]]) -> list[tuple[ast.AST, ast.expr | None]]:
     """Every place a call of nodes names a frame above it (LEVEL), with the level's expression: (the keyword, its
     value) for a `stacklevel` keyword and for that key of a dict display unpacked into the call; (the call, its
-    third positional argument) for a call of WARN, and (the call, None) for one whose third argument or keywords
-    an unpacking may give."""
+    positional argument at LEVEL_AT) for a call of WARN, and (the call, None) for one whose argument there or
+    keywords an unpacking may give."""
     out = []
     for n in nodes:
         if not isinstance(n, ast.Call):
@@ -543,30 +605,29 @@ def levels(nodes: list[ast.AST], bound: dict[str, set[str]]) -> list[tuple[ast.A
                     out.append((n, None))
             elif k.arg is None and warns:
                 out.append((n, None))
-        if warns and any(isinstance(a, ast.Starred) for a in n.args[:3]):
+        if warns and any(isinstance(a, ast.Starred) for a in n.args[: LEVEL_AT + 1]):
             out.append((n, None))
-        elif warns and len(n.args) > 2:
-            out.append((n, n.args[2]))
+        elif warns and len(n.args) > LEVEL_AT:
+            out.append((n, n.args[LEVEL_AT]))
     return out
 
 
-@functools.lru_cache(maxsize=4096)
+@functools.cache
 def _observer(text: str) -> str | None:
     """The first primitive a file names that reads frames, code objects or source text (C4, the program), None when
     there is none."""
-    t = ast.parse(text)
-    nodes = list(ast.walk(t))
+    nodes = list(ast.walk(ast.parse(text)))
     names = _names(nodes)
-    idents = _identified(text)[0]
+    scan = _scan(text)
     hit = [
         i
-        for i in sorted({*idents, *filter(None, map(_literal, nodes))})
+        for i in sorted({*scan.named, *filter(None, map(_literal, nodes))})
         if i in FRAMES or i in CODE or i.startswith("co_")
     ]
     # a level is the program's unless a call names it as a literal up to NEAR; every other mention of the name (a
     # parameter, an attribute, a string that is the name) may be a level reached through data
     lv = levels(nodes, names)
-    named = idents.count(LEVEL) + sum(isinstance(n, ast.Constant) and n.value == LEVEL for n in nodes)
+    named = scan.levels + sum(isinstance(n, ast.Constant) and n.value == LEVEL for n in nodes)
     if named > sum(isinstance(k, ast.keyword) for k, _ in lv) or not all(
         isinstance(v, ast.Constant) and type(v.value) is int and v.value <= NEAR for _, v in lv
     ):
@@ -630,7 +691,7 @@ def _top(tree: ast.Module, name: str) -> ast.AST | None:
     return ds[0] if len(ds) == 1 else None
 
 
-def _same(a: object, b: object, pairs: list) -> bool:
+def _same(a: object, b: object, pairs: list[tuple[ast.AST, object]]) -> bool:
     """a and b are one tree. A tagged node of a is paired with the node it faces; one tagged as an exit faces any
     jump."""
     if (tag := getattr(a, "tag", None)) is not None:
@@ -646,7 +707,7 @@ def _same(a: object, b: object, pairs: list) -> bool:
     return a == b
 
 
-def _codes(co: object, out: dict | None = None) -> dict:
+def _codes(co: types.CodeType, out: dict | None = None) -> dict[tuple[str, int], types.CodeType]:
     """The code objects nested in co, by (name, first line)."""
     out = {} if out is None else out
     for c in co.co_consts:
@@ -656,7 +717,7 @@ def _codes(co: object, out: dict | None = None) -> dict:
     return out
 
 
-def _frees(co: object, out: dict | None = None) -> dict:
+def _frees(co: types.CodeType, out: dict | None = None) -> dict[tuple[str, int], set[str]]:
     """The free variables of the code objects nested in co, by (name, first line): a union where two share both."""
     out = {} if out is None else out
     for c in co.co_consts:
@@ -666,18 +727,35 @@ def _frees(co: object, out: dict | None = None) -> dict:
     return out
 
 
-def _span(n: ast.AST) -> tuple[int, int, int, int]:
-    return (n.lineno, n.col_offset, n.end_lineno, n.end_col_offset)
+class _Span(typing.NamedTuple):
+    """A source span as the compiler records it, of a node or of an instruction (there any part may be None)."""
+
+    lineno: int | None
+    col: int | None
+    end_lineno: int | None
+    end_col: int | None
+
+    @property
+    def start(self) -> tuple[int | None, int | None]:
+        return (self.lineno, self.col)
+
+    @property
+    def end(self) -> tuple[int | None, int | None]:
+        return (self.end_lineno, self.end_col)
 
 
-def _within(p: tuple, q: tuple) -> bool:
-    """Position p lies inside span q."""
-    return p[0] is not None and q[:2] <= p[:2] and p[2:] <= q[2:]
+def _span(n: ast.AST) -> _Span:
+    return _Span(n.lineno, n.col_offset, n.end_lineno, n.end_col_offset)
 
 
-def _at(i: dis.Instruction) -> tuple:
+def _at(i: dis.Instruction) -> _Span:
     p = i.positions
-    return (p.lineno, p.col_offset, p.end_lineno, p.end_col_offset)
+    return _Span(p.lineno, p.col_offset, p.end_lineno, p.end_col_offset)
+
+
+def _within(p: _Span, q: _Span) -> bool:
+    """Position p lies inside span q."""
+    return p.lineno is not None and q.start <= p.start and p.end <= q.end
 
 
 def _line(fn: ast.AST) -> int:
@@ -709,6 +787,11 @@ def _reached_in(t: symtable.SymbolTable, names: set[str], how: Callable[[symtabl
     return out
 
 
+def _from_around(s: symtable.Symbol) -> bool:
+    """A scope reads the variable of symbol s from around itself: free, or global by no declaration."""
+    return s.is_free() or (s.is_global() and not s.is_declared_global())
+
+
 def _own(stmts: list[ast.stmt]) -> list[ast.AST]:
     """The nodes of stmts outside the defs, lambdas and classes they hold."""
     todo, out = list(stmts), []
@@ -720,21 +803,30 @@ def _own(stmts: list[ast.stmt]) -> list[ast.AST]:
     return out
 
 
+def _parameters(fn: ast.AST) -> set[str]:
+    """The names of the parameters of def fn."""
+    return {p.arg for p in ast.walk(fn.args) if isinstance(p, ast.arg)}
+
+
+def _def_at(tree: ast.AST, fn: ast.AST) -> ast.AST:
+    """The def of tree that fn is in another tree of the same text: the one of its name and span."""
+    return next(n for n in ast.walk(tree) if isinstance(n, FUNCS) and n.name == fn.name and _span(n) == _span(fn))
+
+
 class _Plain(ast.NodeTransformer):
     """generic_visit(fn) makes plain locals of fn's cells `names`: every scope nested in fn that captures one (the
     compiler's free variables of its code object, `frees`: a namesake a scope binds for itself is its own) names it
     otherwise, and reads those it named where it is made (when it may first run). The compiler then checks each read
     of them (LOAD_FAST_CHECK), which it does not for a cell."""
 
-    def __init__(self, names: set[str], frees: dict) -> None:
+    def __init__(self, names: set[str], frees: dict[tuple[str, int], set[str]]) -> None:
         self.names, self.frees = names, frees
 
     def scope(self, s: ast.AST) -> ast.AST | list[ast.stmt]:
-        at = (
-            (s.name, _line(s))
-            if isinstance(s, (*FUNCS, ast.ClassDef))
-            else ("<lambda>" if isinstance(s, ast.Lambda) else "<genexpr>", s.lineno)
-        )
+        if isinstance(s, (*FUNCS, ast.ClassDef)):
+            at = (s.name, _line(s))
+        else:
+            at = ("<lambda>" if isinstance(s, ast.Lambda) else "<genexpr>", s.lineno)
         free = self.names & self.frees.get(at, self.names)
         hit = [n for n in ast.walk(s) if isinstance(n, ast.Name) and n.id in free]
         reads = ast.Tuple([ast.Name(v, ast.Load()) for v in sorted({n.id for n in hit})], ast.Load())
@@ -800,16 +892,6 @@ def _returns(stmts: list[ast.stmt], loop: bool = False, final: frozenset = froze
     return out
 
 
-KIND = {ast.Continue: "cont", ast.Break: "brk", ast.Return: "ret"}
-STORES = ("STORE_FAST", "DELETE_FAST", "STORE_DEREF", "DELETE_DEREF")
-CLEARS = "LOAD_FAST_AND_CLEAR"  # saves the function's value of a variable of the comprehension inlined at its span
-SCOPED = ("LOAD_NAME", "LOAD_FROM_DICT_OR_GLOBALS")  # a name load that a class body or exec scope may answer
-YIELDS = (ast.Yield, ast.YieldFrom)
-GUARDS = (ast.Try, ast.TryStar, ast.With, ast.AsyncWith)  # the statements that act on an exception passing them
-SCOPED_BY = (*FUNCS, ast.Lambda, ast.ClassDef)  # the nodes that are the scope of what they hold
-CALL_SITES = (ast.Expr, ast.Assign, ast.Return)  # the statements a call site may be
-
-
 class _CallSite:
     """The unique direct call of the extracted function in tree (ok: there is one), plain or delegated to (`yield
     from`): its statement, the list holding it, its enclosing scope, and every statement's place (the node, field
@@ -846,11 +928,23 @@ class _CallSite:
             self.block = self.up[id(self.stmt)][2]
             self.i = self.block.index(self.stmt)
 
+    def holders(self) -> Iterator[ast.AST]:
+        """The nodes of the caller that hold the call site, innermost first."""
+        n = self.stmt
+        while (n := self.up[id(n)][0]) is not self.caller:
+            yield n
+
     def guarded(self) -> bool:
         """The call site stands under a try or with of its caller."""
-        n, out = self.stmt, False
-        while (n := self.up[id(n)][0]) is not self.caller:
-            out = out or isinstance(n, GUARDS)
+        return any(isinstance(n, GUARDS) for n in self.holders())
+
+    def above(self) -> list[ast.AST]:
+        """The defs and classes holding the call site, innermost (the caller) first."""
+        out, up = [self.caller], self.caller
+        while id(up) in self.up:
+            up = self.up[id(up)][0]
+            if isinstance(up, (*FUNCS, ast.ClassDef)):
+                out.append(up)
         return out
 
     def after(self, s: ast.stmt) -> tuple:
@@ -988,34 +1082,67 @@ def _sentinel(tree: ast.Module, name: str) -> list[ast.stmt]:
     ]
 
 
-@functools.lru_cache(maxsize=4096)
-def _reached(text: str) -> frozenset[str]:
-    """The words by which a file reaches into another's namespace: its attributes, imports and strings."""
-    return frozenset(
-        w
-        for n in ast.walk(_parsed(text))
-        for w in (
-            [n.attr]
-            if isinstance(n, ast.Attribute)
-            else [*n.name.split("."), n.asname]
-            if isinstance(n, ast.alias)
-            else _words(n.value)
-            if isinstance(n, ast.Constant) and isinstance(n.value, str)
-            else []
-        )
-    )
+@dataclasses.dataclass(frozen=True, slots=True)
+class _Reading:
+    """One reading of an extraction's call site in y's tree: which statements after the call are the call site's own,
+    and what each of its slots is."""
+
+    tree: ast.Module
+    ext: ast.FunctionDef  # the extracted function
+    site: _CallSite
+    params: list[str]
+    glob: list[str]  # the names the extracted function declares global
+    body: list[ast.stmt]  # the fragment: the extracted function's statements after its declaration and sentinel
+    binds: list[tuple[str, str, str, ast.If]]  # the call site's optional outs (_binds)
+    opt: dict[str, str]  # slot -> the optional out the call site binds to it unless it is the sentinel
+    tests: list[tuple[int, ast.If]]  # the call site's dispatch (_tests)
+    stmts: list[ast.stmt]  # the call site's statements
+    default: ast.stmt | None  # the call site's jump for an exit class no test names (None: control falls out of it)
+    action: dict[int, ast.stmt]  # exit class -> the call site's jump
+    exit_slot: str | None  # the slot of the exit class
+    temps: set[str]  # the slots that are temporaries of the call site
+    outs: list[str]  # the slots that are locals of the caller the fragment writes
+    vslot: str | None  # the slot of the value the call site returns
+    slots: list[str]  # the names the call's result fills ([RESULT] for a call site `return f(ins)`)
+    span: _Span  # from the start of the call site's first statement to the end of its last
+    above: list[ast.AST]  # the defs and classes holding the call site, the caller first
 
 
-@functools.lru_cache(maxsize=4096)
-def _mentioned(text: str, strings: bool) -> frozenset[str]:
-    """_idents of a file's text, read once per text."""
-    out, words = _identified(text)
-    return frozenset(out + words if strings else out)
+@dataclasses.dataclass(frozen=True, slots=True)
+class _Compiled:
+    """The compiler's facts on y: the symbol tables and code objects of the extracted function and of the caller."""
+
+    mod: symtable.SymbolTable
+    ext_table: symtable.SymbolTable
+    caller_table: symtable.SymbolTable
+    codes: dict[tuple[str, int], types.CodeType]
+    frees: dict[tuple[str, int], set[str]]
+    ext_code: types.CodeType
+    caller_code: types.CodeType
 
 
-def _fixed(
-    st: _CallSite, above: list[ast.AST], mod: symtable.SymbolTable, codes: dict, frees: dict, y: str, path: str, v: str
-) -> str | None:
+@dataclasses.dataclass(frozen=True, slots=True)
+class _Exit:
+    """One return of the extracted function."""
+
+    cls: int | None  # its exit class (None: the call site has no dispatch)
+    vals: dict[str, ast.expr]  # the value it returns per slot
+    ret: ast.Return
+    loop: bool  # a loop of the extracted function holds it
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _Writes:
+    """What the extracted function binds, by the symbol tables and the compiled code."""
+
+    binds: set[str]  # every name it or a scope nested in it binds
+    stores: dict[str, list[_Span]]  # per name it stores or deletes, where
+    local: set[str]  # the locals of the caller
+    gone: set[str]  # the names it binds that the caller names no more
+    written: list[str]  # the locals of the caller the fragment writes, with its outs
+
+
+def _fixed(r: _Reading, c: _Compiled, y: str, path: str, v: str) -> str | None:
     """Why v, a free variable of the call site's caller that the call passes, may be another value (or unbound) at a
     read of the fragment than at the call; None: it may not. Its owner g is the nearest function around the caller
     holding it as a local (a class between them is skipped, as the language skips it) and d the def or class of g's
@@ -1027,10 +1154,11 @@ def _fixed(
     between, once per activation); and where no store is d's own, v is definitely bound where d is made (g compiled
     with v a plain local, _Plain, reads it there by LOAD_FAST)."""
     why = f"O2: {v}, a variable of a function around the caller, may be bound again or unbound while the region runs"
+    above = r.above
     for k in range(1, len(above)):
         g = above[k]
         if isinstance(g, FUNCS):
-            tg = _table(mod, g)
+            tg = _table(c.mod, g)
             if tg is None or v not in tg.get_identifiers():
                 return why
             if (s := tg.lookup(v)).is_local():
@@ -1039,7 +1167,7 @@ def _fixed(
                 return why
     else:
         return why
-    d, cg = above[k - 1], codes.get((g.name, _line(g)))
+    d, cg = above[k - 1], c.codes.get((g.name, _line(g)))
     span = _span(d)
     if cg is None or any(
         s.get_name() == v and (s.is_nonlocal() or (s.is_free() and s.is_assigned()))
@@ -1048,7 +1176,7 @@ def _fixed(
     ):
         return why
     loops, n = [], d
-    while (n := st.up[id(n)][0]) is not g:
+    while (n := r.site.up[id(n)][0]) is not g:
         if isinstance(n, LOOPS):
             loops.append(_span(n))
     own = False
@@ -1057,15 +1185,71 @@ def _fixed(
             p = _at(i)
             if p == span and isinstance(d, FUNCS) and d.name == v and not d.decorator_list and not loops:
                 own = True
-            elif None in p or p[2:] > span[:2] or any(_within(p, q) for q in loops):
+            elif None in p or p.end > span.start or any(_within(p, q) for q in loops):
                 return why
     if not own:
         t = _facts(y)
-        fn = next(n for n in ast.walk(t) if isinstance(n, FUNCS) and n.name == g.name and _span(n) == _span(g))
-        _Plain({v}, frees).generic_visit(fn)
+        fn = _def_at(t, g)
+        _Plain({v}, c.frees).generic_visit(fn)
         co = _codes(compile(ast.fix_missing_locations(t), path, "exec"))[(g.name, _line(g))]
         if {i.opname for i in dis.get_instructions(co) if i.argval == v and _at(i) == span} != {"LOAD_FAST"}:
             return why
+    return None
+
+
+def _defined_before(ytree: ast.Module, ext: ast.AST, top: ast.stmt) -> str | None:
+    """C3, the place of the def: before the top-level statement holding its caller, and before no star import, which
+    could rebind its name."""
+    if ytree.body.index(ext) > ytree.body.index(top):
+        return "O3: the helper is defined after the statement holding its caller"
+    if any(
+        isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names)
+        for s in ytree.body[ytree.body.index(ext) + 1 :]
+        for n in ast.walk(s)
+    ):
+        return "O3: a star import after the helper's def may rebind its name"
+    return None
+
+
+def _slots(st: _CallSite) -> list[str] | str:
+    """The names the call site binds the call's result to (none where it is an expression statement or a return);
+    else why it is no call site (C1)."""
+    if not isinstance(st.stmt, ast.Assign):
+        return []
+    t = st.stmt.targets[0]
+    elts = t.elts if isinstance(t, ast.Tuple) else [t]
+    if len(st.stmt.targets) != 1 or not all(isinstance(e, ast.Name) for e in elts):
+        return "O1: the call's result is not bound to names"
+    slots = [e.id for e in elts]
+    if len(set(slots)) != len(slots):
+        return "O1: a slot is bound twice"
+    return slots
+
+
+def _sentinel_made_once(
+    ytree: ast.Module,
+    top: ast.stmt,
+    binds: list[tuple[str, str, str, ast.If]],
+    extracted: str,
+    x: str,
+    reached: frozenset[str],
+    context: dict[str, str],
+) -> str | None:
+    """C3 on the sentinel of a call site's optional outs: one fresh module-level empty list display, made before the
+    statement holding the caller runs, and named nowhere but where the extraction puts it."""
+    made = _sentinel(ytree, name := binds[0][2])
+    if {b[2] for b in binds} != {name} or len(made) != 1 or ytree.body.index(made[0]) > ytree.body.index(top):
+        return "O3: the sentinel is not one module-level `[]` made before the statement holding its caller"
+    if (
+        name == extracted
+        or _scan(x).holds(name)
+        or name in reached
+        or any(name in _vocabulary(t) for t in context.values())
+    ):
+        return "O3: the sentinel's name is not fresh"
+    # named twice (its definition, the extracted function's first statement) and once per optional out (its test)
+    if _idents(ytree).count(name) != 2 + len(binds):
+        return "O3: the sentinel is named outside its definition, the helper's first statement and the site's tests"
     return None
 
 
@@ -1079,22 +1263,17 @@ def _extraction(
     # file's namespace for it (an attribute, an import, a string); another module's own binding of the name is
     # another name
     reached = frozenset().union(*(_reached(t) for f, t in files.items() if f != path))
-    if extracted in _mentioned(x, True) or extracted in reached:
+    if _scan(x).holds(extracted) or extracted in reached:
         return "O3: the helper's name is not fresh"
     ytree = ast.parse(y)
     ext = _top(ytree, extracted)
-    if ext is None or (why := _no_effect_at_definition(ext, ytree)) is not None:
-        return why or "O3: no module-level helper"
+    if ext is None:
+        return "O3: no module-level helper"
+    if (why := _no_effect_at_definition(ext, ytree)) is not None:
+        return why
     a = ext.args
-    if (
-        a.defaults
-        or a.kwonlyargs
-        or a.vararg
-        or a.kwarg
-        or a.posonlyargs
-        or any(p.annotation for p in a.args)
-        or ext.returns
-    ):
+    plain = not (a.defaults or a.kwonlyargs or a.vararg or a.kwarg or a.posonlyargs)
+    if not plain or any(p.annotation for p in a.args) or ext.returns:
         return "O3: the helper's signature is not plain parameters"
     st = _CallSite(ytree, extracted)
     if not st.ok:
@@ -1104,41 +1283,20 @@ def _extraction(
     if (
         st.delegated
         and any(isinstance(n, ast.YieldFrom) for n in _own(ext.body))
-        and any(ITERABLE in _mentioned(t, False) for t in files.values())
+        and any(ITERABLE in _scan(t).named for t in files.values())
     ):
         return "O2: a region that delegates, in a program that may make a generator delegate to an awaitable"
     top = next(t for t in ytree.body if t.lineno <= st.caller.lineno <= t.end_lineno)
-    if ytree.body.index(ext) > ytree.body.index(top):
-        return "O3: the helper is defined after the statement holding its caller"
-    if any(
-        isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names)
-        for s in ytree.body[ytree.body.index(ext) + 1 :]
-        for n in ast.walk(s)
-    ):
-        return "O3: a star import after the helper's def may rebind its name"
-    slots = []
-    if isinstance(st.stmt, ast.Assign):
-        t = st.stmt.targets[0]
-        elts = t.elts if isinstance(t, ast.Tuple) else [t]
-        if len(st.stmt.targets) != 1 or not all(isinstance(e, ast.Name) for e in elts):
-            return "O1: the call's result is not bound to names"
-        slots = [e.id for e in elts]
-        if len(set(slots)) != len(slots):
-            return "O1: a slot is bound twice"
+    if (why := _defined_before(ytree, ext, top)) is not None:
+        return why
+    slots = _slots(st)
+    if isinstance(slots, str):
+        return slots
     binds = _binds(st, slots)
-    if binds:  # the sentinel: one fresh module-level empty list display, made before the caller's statement runs
-        made = _sentinel(ytree, name := binds[0][2])
-        if {b[2] for b in binds} != {name} or len(made) != 1 or ytree.body.index(made[0]) > ytree.body.index(top):
-            return "O3: the sentinel is not one module-level `[]` made before the statement holding its caller"
-        if (
-            name == extracted
-            or name in _mentioned(x, True)
-            or name in reached
-            or any(name in _vocabulary(t) for t in context.values())
-        ):
-            return "O3: the sentinel's name is not fresh"
-        if _idents(ytree).count(name) != 2 + len(binds):
-            return "O3: the sentinel is named outside its definition, the helper's first statement and the site's tests"
+    if binds and (why := _sentinel_made_once(ytree, top, binds, extracted, x, reached, context)) is not None:
+        return why
+    # the readings of the call site: the jump after its tests is its own or the caller's (tail), and the extracted
+    # function's last return is where the fragment falls through or a statement of the fragment (final)
     tests = _tests(st, slots, _width(binds))
     rest = st.block[st.i + 1 + _width(binds) + len(tests) :]
     tails = [True, False] if rest and _jump(rest[0], slots) and not isinstance(st.stmt, ast.Return) else [False]
@@ -1146,39 +1304,66 @@ def _extraction(
     falls_at_end = body and isinstance(body[-1], ast.Return) and not isinstance(st.stmt, ast.Return)
     finals = ["fall", "stmt"] if falls_at_end else ["stmt"]
     first = None
-    for tail in tails:
-        for final in finals:
-            why = _attempt(x, y, path, extracted, slots, len(tests), tail, final)
-            if why is None:
-                return None
-            first = first or why
+    for k, (tail, final) in enumerate(itertools.product(tails, finals)):
+        if k:  # a reading changes the tree it is checked on: each one after the first reads y afresh
+            ytree = ast.parse(y)
+            ext, st = _top(ytree, extracted), _CallSite(ytree, extracted)
+        why = _attempt(x, y, path, ytree, ext, st, slots, tail, final)
+        if why is None:
+            return None
+        first = first or why
     return first
 
 
 def _attempt(
-    x: str, y: str, path: str, extracted: str, slots: list[str], ntests: int, tail: bool, final: str
+    x: str,
+    y: str,
+    path: str,
+    ytree: ast.Module,
+    ext: ast.FunctionDef,
+    st: _CallSite,
+    slots: list[str],
+    tail: bool,
+    final: str,
 ) -> str | None:
-    """One reading of the call site (tail: the jump after its tests is its own; final: the extracted function's last
-    return is where the fragment falls through, or a statement of the fragment) checked in full."""
-    ytree = ast.parse(y)
-    ext, st = _top(ytree, extracted), _CallSite(ytree, extracted)
-    caller, call = st.caller, st.call
+    """One reading of the call site st of ytree, y's tree (tail: the jump after its tests is its own; final: the
+    extracted function's last return is where the fragment falls through, or a statement of the fragment), checked
+    in full: each condition in turn, the first refusal the answer. The tree is changed."""
+    r = _reading(ytree, ext, st, slots, tail)
+    if isinstance(r, str):
+        return r
+    ext_idents = set(_idents(ext))
+    if (why := _fragment_moves(r, ext_idents) or _temporaries_at_site(r, ext_idents)) is not None:
+        return why
+    c = _compiled(r, y, path)
+    if isinstance(c, str):
+        return c
+    if (why := _unobservable_call(r, c)) is not None:
+        return why
+    falls = _falls_off_end(r, path)
+    exits = _exits(r, falls)
+    if isinstance(exits, str):
+        return exits
+    return _single_change(r, exits, x, final, falls) or _complete_interface(r, c, exits, falls, y, path)
+
+
+def _reading(ytree: ast.Module, ext: ast.FunctionDef, st: _CallSite, slots: list[str], tail: bool) -> _Reading | str:
+    """The reading of call site st in which the jump after its tests is its own (tail) or not; else why the call, the
+    extracted function's first statements and the call site's jumps are not those of an extraction (C2 for the
+    arguments and the sentinel, C1 for the slots)."""
     params = [p.arg for p in ext.args.args]
+    call = st.call
     if call.keywords or not all(isinstance(e, ast.Name) for e in call.args) or [e.id for e in call.args] != params:
         return "O2: the arguments are not the parameters' names"
     glob = ext.body[0].names if isinstance(ext.body[0], ast.Global) else []
     body = ext.body[1:] if glob else list(ext.body)
     returning = isinstance(st.stmt, ast.Return)
     binds = _binds(st, slots)
-    # slot -> the optional out the call site binds to it unless it is the sentinel
     opt = {t: o for t, o, _, _ in binds}
-    tests = _tests(st, slots, _width(binds))[:ntests]
-    site_stmts = [
-        st.stmt,
-        *st.block[st.i + 1 :][: _width(binds)],
-        *(s for _, s in tests),
-        *st.block[st.i + 1 + _width(binds) + len(tests) :][:tail],
-    ]
+    tests = _tests(st, slots, _width(binds))
+    after = st.block[st.i + 1 :]
+    tail_jump = after[_width(binds) + len(tests) :][:1] if tail else []
+    site_stmts = [st.stmt, *after[: _width(binds)], *(s for _, s in tests), *tail_jump]
     if opt:
         first = body[0] if body else None
         if not (
@@ -1192,19 +1377,49 @@ def _attempt(
         body = body[1:]
     # the call site's jump per exit class (None: control falls out of the call site) and the slots that are its
     # temporaries; a call site `return f(ins)` is the one jump `return` of the slot the result itself fills (RESULT)
-    default = site_stmts[-1] if tail else st.stmt if returning else None
+    if tail:
+        default = site_stmts[-1]
+    elif returning:
+        default = st.stmt
+    else:
+        default = None
     action = {c: s.body[0] for c, s in tests}
     exit_slot = slots[0] if tests else None
-    value_slots = {j.value.id for j in (*action.values(), *site_stmts[1:][-1:] * tail) if isinstance(j, ast.Return)}
+    value_slots = {j.value.id for j in (*action.values(), *tail_jump) if isinstance(j, ast.Return)}
     temps = value_slots | ({exit_slot} if tests else set()) | opt.keys()
     if len(value_slots) > 1 or exit_slot in value_slots or (value_slots | {exit_slot}) & opt.keys():
         return "O1: the site's jumps return different slots"
     if len(set(opt.values())) != len(opt) or set(opt.values()) & {*slots, *params}:
         return "O1: an optional out is bound twice, a slot or a parameter"
-    outs = [s for s in slots if s not in temps]
-    vslot = RESULT if returning else next(iter(value_slots), None)
-    slots = [RESULT] if returning else slots
-    own = _own(body)
+    return _Reading(
+        tree=ytree,
+        ext=ext,
+        site=st,
+        params=params,
+        glob=glob,
+        body=body,
+        binds=binds,
+        opt=opt,
+        tests=tests,
+        stmts=site_stmts,
+        default=default,
+        action=action,
+        exit_slot=exit_slot,
+        temps=temps,
+        outs=[s for s in slots if s not in temps],
+        vslot=RESULT if returning else next(iter(value_slots), None),
+        slots=[RESULT] if returning else slots,
+        span=_Span(*_span(site_stmts[0]).start, *_span(site_stmts[-1]).end),
+        above=st.above(),
+    )
+
+
+def _fragment_moves(r: _Reading, ext_idents: set[str]) -> str | None:
+    """C2, what a fragment in a frame of its own may hold: no await or scope declaration; a yield if and only if the
+    call site delegates to the extracted function, and then where no handler meets an exception on its way out; no
+    zero-argument super and no class-private name (ext_idents: the identifiers of the extracted function)."""
+    st, caller = r.site, r.site.caller
+    own = _own(r.body)
     if any(
         isinstance(n, ast.Await | ast.AsyncFor | ast.AsyncWith | ast.Nonlocal | ast.Global)
         or (isinstance(n, ast.comprehension) and n.is_async)
@@ -1225,64 +1440,87 @@ def _attempt(
             "O2: the delegation stands under a try or with of its caller (a StopIteration leaving the helper "
             "would reach it as a RuntimeError)"
         )
-    ext_idents = set(_idents(ext))
     if any(i in ("super", "__class__") or (i.startswith("__") and not i.endswith("__")) for i in ext_idents):
         return "O2: super, __class__ or a class-private name in the region"
-    if temps & ext_idents:
+    return None
+
+
+def _named(roots: list[ast.AST], names: set[str]) -> int:
+    """How many times the trees `roots` name one of `names`."""
+    return sum(isinstance(n, ast.Name) and n.id in names for root in roots for n in ast.walk(root))
+
+
+def _temporaries_at_site(r: _Reading, ext_idents: set[str]) -> str | None:
+    """C1, the temporaries: the call site alone names them, so with the call site inlined back they are gone."""
+    caller = r.site.caller
+    if r.temps & ext_idents:
         return "O1: a site temporary occurs in the helper"
-    count = lambda roots: sum(isinstance(n, ast.Name) and n.id in temps for r in roots for n in ast.walk(r))
-    if count(site_stmts) != count([caller]) or temps & {p.arg for p in ast.walk(caller.args) if isinstance(p, ast.arg)}:
+    if _named(r.stmts, r.temps) != _named([caller], r.temps) or r.temps & _parameters(caller):
         return "O1: a site temporary occurs outside the site"
-    goes = st.goes(site_stmts[-1])
-    site_span = (*_span(site_stmts[0])[:2], *_span(site_stmts[-1])[2:])
-    inside = lambda p: _within(p, site_span)
-    loops = [_span(n) for n in ast.walk(caller) if isinstance(n, LOOPS) and any(c is st.stmt for c in ast.walk(n))]
-    # the compiler's facts on y: symbol tables and code objects of the extracted function and of the caller
+    return None
+
+
+def _compiled(r: _Reading, y: str, path: str) -> _Compiled | str:
+    """The compiler's facts on y (_Compiled); else that it gives none of the extracted function or of the caller."""
+    caller = r.site.caller
     mod = symtable.symtable(y, path, "exec")
-    ext_table, caller_table = _table(mod, ext), _table(mod, caller)
+    ext_table, caller_table = _table(mod, r.ext), _table(mod, caller)
     whole = compile(_facts(y), path, "exec")
     codes, frees = _codes(whole), _frees(whole)
-    ext_code, caller_code = codes.get((extracted, _line(ext))), codes.get((caller.name, _line(caller)))
+    ext_code, caller_code = codes.get((r.ext.name, _line(r.ext))), codes.get((caller.name, _line(caller)))
     if ext_table is None or caller_table is None or ext_code is None or caller_code is None:
         return "O2: no symbol table or code object"
-    # C4, the function and the fragment: the function (the caller's code and the extracted function's) reads its own
-    # locals, or the fragment names a frame above it
+    return _Compiled(mod, ext_table, caller_table, codes, frees, ext_code, caller_code)
+
+
+def _unobservable_call(r: _Reading, c: _Compiled) -> str | None:
+    """C4, the function and the fragment: the function (the caller's code and the extracted function's) reads its
+    own locals, or the fragment names a frame above it."""
     reads = {
         i.argval
-        for co in (caller_code, ext_code)
+        for co in (c.caller_code, c.ext_code)
         for k in _all_codes(co)
         for i in dis.get_instructions(k)
         if i.opname in ("LOAD_GLOBAL", *SCOPED)
     } & (OWN | BARE)
-    function_nodes = [n for d in (caller, ext) for n in ast.walk(d)]
+    function_nodes = [n for d in (r.site.caller, r.ext) for n in ast.walk(d)]
     given = {
         id(n.func)
         for n in function_nodes
         if isinstance(n, ast.Call) and n.args and not isinstance(n.args[0], ast.Starred)
     }
-    names = _names(list(ast.walk(ytree)))
+    names = _names(list(ast.walk(r.tree)))
     if (
         reads & OWN
         or any(isinstance(n, ast.Name) and n.id in reads and id(n) not in given for n in function_nodes)
         or reads_own(function_nodes, names)
     ):
         return "channel: the unit reads its own locals (locals, eval, exec, vars or dir without a first argument)"
-    if levels(list(ast.walk(ext)), names):
+    if levels(list(ast.walk(r.ext)), names):
         return "channel: the region names a frame above it (stacklevel)"
+    return None
+
+
+def _falls_off_end(r: _Reading, path: str) -> bool:
+    """The extracted function may fall off its end: the compiler keeps a statement put after the fragment."""
     probe = ast.Module(
-        [ast.FunctionDef("p", ext.args, [*body, ast.Expr(ast.Name(SENTINEL, ast.Load()))], [], None, None, [])], []
+        [ast.FunctionDef("p", r.ext.args, [*r.body, ast.Expr(ast.Name(SENTINEL, ast.Load()))], [], None, None, [])], []
     )
     ast.fix_missing_locations(probe)
-    falls = any(
+    return any(
         i.argval == SENTINEL for c in _codes(compile(probe, path, "exec")).values() for i in dis.get_instructions(c)
     )
-    if falls and (tests or len(slots) > 1 or opt):
+
+
+def _exits(r: _Reading, falls: bool) -> list[_Exit] | str:
+    """The exits of the extracted function, one per return; else why one does not fill the call site's slots (C1) or
+    returns an out otherwise than by name (C2)."""
+    slots, outs = r.slots, r.outs
+    if falls and (r.tests or len(slots) > 1 or r.opt):
         return "O2: the helper may fall through without filling the site's slots"
-    # the exits of the extracted function: (exit class, the value per slot, the return, whether a loop of the
-    # extracted function holds it)
     exits = []
-    for r, loop, fin in _returns(body):
-        v = r.value
+    for ret, loop, fin in _returns(r.body):
+        v = ret.value
         if not slots:
             vals = {} if _none(v) else None
         elif len(slots) == 1:
@@ -1292,15 +1530,15 @@ def _attempt(
             vals = dict(zip(slots, v.elts, strict=True)) if filled else None
         if vals is None:
             return "O1: a return of the helper does not fill the site's slots"
-        e = vals.get(exit_slot)
-        if tests and not (isinstance(e, ast.Constant) and type(e.value) is int):
+        e = vals.get(r.exit_slot)
+        if r.tests and not (isinstance(e, ast.Constant) and type(e.value) is int):
             return "O1: a class index is not an integer literal"
         for o in outs:
             if not ((isinstance(vals[o], ast.Name) and vals[o].id == o) or _none(vals[o])):
                 return f"O2: out {o} is returned as neither itself nor None"
             if isinstance(vals[o], ast.Name) and o in fin:
                 return f"O2: out {o} is returned under a finally that mentions it"
-        for t, o in opt.items():
+        for t, o in r.opt.items():
             if not (isinstance(vals[t], ast.Name) and vals[t].id == o) or o in fin:
                 return f"O2: optional out {o} is not returned by name, or under a finally that mentions it"
         seen = False  # the value is evaluated before the names beside it are read
@@ -1308,244 +1546,318 @@ def _attempt(
             if seen and not isinstance(vals[s], ast.Constant):
                 return "O2: a name is read before the returned value is evaluated"
             seen = seen or not isinstance(vals[s], ast.Name | ast.Constant)
-        exits.append((e.value if tests else None, vals, r, loop))
-    # C1: the extracted function inlined back is x's tree, each exit facing a jump of the same continuation
-    for k, (_, _, r, _) in enumerate(exits):
-        r.tag, r.k = "exit", k
-    inlined = list(body)
-    # the exit that stands for the fragment falling through to the statement after it
+        exits.append(_Exit(e.value if r.tests else None, vals, ret, loop))
+    return exits
+
+
+def _issued(r: _Reading, goes: dict[str, tuple], cls: int | None, value: ast.expr | None) -> tuple[str, tuple]:
+    """The jump the call site issues for exit class cls: its kind and continuation (goes: _CallSite.goes)."""
+    j = r.action.get(cls, r.default)
+    kind = "fall" if j is None else KIND[type(j)]
+    return kind, goes[kind] if kind != "ret" or _none(value) else ("own", "value")
+
+
+def _single_change(r: _Reading, exits: list[_Exit], x: str, final: str, falls: bool) -> str | None:
+    """C1: the extracted function inlined back at its call site is x's tree, each exit facing a jump of x of the
+    same continuation (final "fall": the last return stands for the fragment falling through to the statement after
+    it). The tree of the reading is changed: it becomes x's."""
+    st, vslot = r.site, r.vslot
+    goes = st.goes(r.stmts[-1])
+    for k, e in enumerate(exits):
+        e.ret.tag, e.ret.k = "exit", k
+    inlined = list(r.body)
     fell = inlined.pop().k if final == "fall" else None
-    st.block[st.i : st.i + len(site_stmts)] = inlined
-    ytree.body.remove(ext)
-    if opt:
-        ytree.body.remove(_sentinel(ytree, binds[0][2])[0])
-    pairs: list = []
-    if not _same(ytree, ast.parse(x), pairs):
+    st.block[st.i : st.i + len(r.stmts)] = inlined
+    r.tree.body.remove(r.ext)
+    if r.opt:
+        r.tree.body.remove(_sentinel(r.tree, r.binds[0][2])[0])
+    pairs: list[tuple[ast.AST, object]] = []
+    if not _same(r.tree, ast.parse(x), pairs):
         return "O1: the helper inlined back is not x"
     faced = {a.k: b for a, b in pairs}
-
-    def issued(c: int | None, value: ast.expr | None) -> tuple[str, tuple]:
-        """The jump the call site issues for exit class c: its kind and continuation."""
-        j = action.get(c, default)
-        kind = "fall" if j is None else KIND[type(j)]
-        return kind, goes[kind] if kind != "ret" or _none(value) else ("own", "value")
-
-    for k, (c, vals, _, loop) in enumerate(exits):
-        kind, to = issued(c, vals.get(vslot))
+    for k, e in enumerate(exits):
+        kind, to = _issued(r, goes, e.cls, e.vals.get(vslot))
         src, b = ("fall", None) if k == fell else (KIND[type(faced[k])], faced[k])
-        if src in ("cont", "brk") and loop:
+        if src in ("cont", "brk") and e.loop:
             return "O1: a jump of a loop inside the region faces a return of the helper"
         if src == kind == "ret":  # the value x returns is the value the call site returns
-            if not _same(vals[vslot], b.value if b.value is not None else ast.Constant(None), []):
+            if not _same(e.vals[vslot], b.value if b.value is not None else ast.Constant(None), []):
                 return "O1: the site returns another value than x"
             continue
-        if vslot is not None and not isinstance(vals[vslot], ast.Constant):
+        if vslot is not None and not isinstance(e.vals[vslot], ast.Constant):
             return "O1: a value is evaluated where x returns none"
         if (goes[src] if src != "ret" or _none(b.value) else ("own", "x")) != to:
             return f"O1: x leaves by {src}, the site by {kind}, to different continuations"
-    if falls and issued(None, None)[1] != goes["fall"]:  # the implicit `return None` of the extracted function
+    # the implicit `return None` of the extracted function
+    if falls and _issued(r, goes, None, None)[1] != goes["fall"]:
         return "O1: the helper falls through where the site does not"
-    # C2: scope classes (symtable)
-    cl = {s.get_name(): s for s in caller_table.get_symbols()}
-    above, up = [st.caller], st.caller  # the defs and classes holding the call site, innermost first
-    while id(up) in st.up:
-        up = st.up[id(up)][0]
-        if isinstance(up, (*FUNCS, ast.ClassDef)):
-            above.append(up)
+    return None
+
+
+def _complete_interface(r: _Reading, c: _Compiled, exits: list[_Exit], falls: bool, y: str, path: str) -> str | None:
+    """C2 by the compiler's facts, each sub-condition in turn: scopes, definite binding, optional outs, cells,
+    liveness."""
+    cl = {s.get_name(): s for s in c.caller_table.get_symbols()}
+    why = _scopes(r, c, cl) or _definitely_bound(r, c, y, path) or _optional_outs_bound_first(r, c, y, path)
+    if why is not None:
+        return why
+    w = _writes(r, c, cl)
+    why = _variables_kept(c, w) or _cells(r, c, w, y, path)
+    if why is not None or not w.written:
+        return why
+    return _dead_after(r, exits, falls, w.written, y, path)
+
+
+def _scopes(r: _Reading, c: _Compiled, cl: dict[str, symtable.Symbol]) -> str | None:
+    """C2, scopes (cl: the caller's symbols by name): no name is of another scope class in the extracted function
+    than in the caller, and the extracted function has no free variable."""
     around = {
         s.get_name()
-        for g in above[1:]
-        if isinstance(g, FUNCS) and (tg := _table(mod, g)) is not None
+        for g in r.above[1:]
+        if isinstance(g, FUNCS) and (tg := _table(c.mod, g)) is not None
         for s in tg.get_symbols()
         if s.is_local()
     }
-    for d in (ext_table, *_nested(ext_table)):
+    for d in (c.ext_table, *_nested(c.ext_table)):
         for s in d.get_symbols():
-            c = cl.get(s.get_name())
-            if d is not ext_table and s.is_global() and c is not None and (c.is_local() or c.is_free()):
+            held = cl.get(s.get_name())
+            if d is not c.ext_table and s.is_global() and held is not None and (held.is_local() or held.is_free()):
                 return f"O2: caller local {s.get_name()} is global in a scope nested in the helper"
-            if s.is_global() and not s.is_declared_global() and c is None and s.get_name() in around:
+            if s.is_global() and not s.is_declared_global() and held is None and s.get_name() in around:
                 return f"O2: {s.get_name()}, a local of a function around the caller, is global in the helper"
-    for s in ext_table.get_symbols():
-        n, c = s.get_name(), cl.get(s.get_name())
-        if s.is_free() or (c is not None and c.is_free() and not s.is_parameter()):
+    for s in c.ext_table.get_symbols():
+        n, held = s.get_name(), cl.get(s.get_name())
+        if s.is_free() or (held is not None and held.is_free() and not s.is_parameter()):
             return f"O2: free variable {n}"
-        if c is None or c.is_free():
+        if held is None or held.is_free():
             continue
-        if c.is_local() and not s.is_local():
+        if held.is_local() and not s.is_local():
             return f"O2: caller local {n} is global in the helper"
-        if not c.is_local() and s.is_local():
+        if not held.is_local() and s.is_local():
             return f"O2: caller global {n} is local in the helper"
-    if set(glob) - {n for n, c in cl.items() if c.is_declared_global()}:
+    if set(r.glob) - {n for n, held in cl.items() if held.is_declared_global()}:
         return "O2: the helper declares a global the caller does not"
-    if not all(o in cl and cl[o].is_local() for o in (*outs, *opt.values(), *temps)):
+    if not all(o in cl and cl[o].is_local() for o in (*r.outs, *r.opt.values(), *r.temps)):
         return "O2: a slot is not a local of the caller"
-    # C2: definite binding (LOAD_FAST_CHECK)
-    if ext_code.co_freevars:
+    return None
+
+
+def _checked(co: types.CodeType) -> bool:
+    """A read of a local in co may be unbound: the compiler checks it."""
+    return any(i.opname == "LOAD_FAST_CHECK" for i in dis.get_instructions(co))
+
+
+def _definitely_bound(r: _Reading, c: _Compiled, y: str, path: str) -> str | None:
+    """C2, definite binding: no read in the extracted function, and no read of an argument at the call, may be
+    unbound (LOAD_FAST_CHECK)."""
+    if c.ext_code.co_freevars:
         return "O2: free variable in the helper"
-    if any(i.opname == "LOAD_FAST_CHECK" for i in dis.get_instructions(ext_code)):
+    if _checked(c.ext_code):
         return "O2: a helper local may be unbound at a read"
     if any(
-        i.opname == "LOAD_FAST_CHECK" and i.argval in params and inside(_at(i))
-        for i in dis.get_instructions(caller_code)
+        i.opname == "LOAD_FAST_CHECK" and i.argval in r.params and _within(_at(i), r.span)
+        for i in dis.get_instructions(c.caller_code)
     ):
         return "O2: an argument may be unbound at the call"
     # a local of the extracted function that a scope nested in it captures: the same reads, as a plain local
-    if ext_code.co_cellvars:
+    if c.ext_code.co_cellvars:
         t = _facts(y)
-        _Plain(set(ext_code.co_cellvars), frees).generic_visit(_top(t, extracted))
-        if any(
-            i.opname == "LOAD_FAST_CHECK"
-            for i in dis.get_instructions(
-                _codes(compile(ast.fix_missing_locations(t), path, "exec"))[(extracted, _line(ext))]
-            )
-        ):
+        _Plain(set(c.ext_code.co_cellvars), c.frees).generic_visit(_top(t, r.ext.name))
+        if _checked(_codes(compile(ast.fix_missing_locations(t), path, "exec"))[(r.ext.name, _line(r.ext))]):
             return "O2: a helper local a nested scope captures may be unbound at a read, or where that scope is made"
-    # the fragment reads an optional out only after binding it: the extracted function without the sentinel's
-    # statement, its returns not reading the out, has no unchecked read; nothing else may hold the sentinel
-    if opt:
-        if set(opt.values()) & set(ext_code.co_cellvars):
-            return "O2: a scope nested in the helper captures an optional out"
-        t = _facts(y)
-        stripped = _top(t, extracted)
-        del stripped.body[bool(glob)]
-        for r, _, _ in _returns(stripped.body):
-            for k, s in enumerate(slots):
-                if s in opt and len(slots) == 1:
-                    r.value = ast.copy_location(ast.Constant(None), r.value)
-                elif s in opt:
-                    r.value.elts[k] = ast.copy_location(ast.Constant(None), r.value.elts[k])
-        if any(
-            i.opname == "LOAD_FAST_CHECK"
-            for i in dis.get_instructions(_codes(compile(t, path, "exec"))[(extracted, _line(ext))])
-        ):
-            return "O2: the region may read an optional out before binding it"
-    # C2: cells. A local a closure of the caller captures passes by value when nothing can write it meanwhile: the
-    # fragment does not, no nested scope does, and it is bound at the call (read from a compilation of the caller
-    # whose nested scopes name it otherwise: it is then a plain local, and its load at the call site says so)
-    local = {n for n, c in cl.items() if c.is_local()}
+    return None
+
+
+def _optional_outs_bound_first(r: _Reading, c: _Compiled, y: str, path: str) -> str | None:
+    """C2, optional outs: the fragment reads an optional out only after binding it. The extracted function without
+    the sentinel's statement, its returns not reading the out, has no unchecked read; nothing else may hold the
+    sentinel."""
+    if not r.opt:
+        return None
+    if set(r.opt.values()) & set(c.ext_code.co_cellvars):
+        return "O2: a scope nested in the helper captures an optional out"
+    t = _facts(y)
+    stripped = _top(t, r.ext.name)
+    del stripped.body[bool(r.glob)]
+    for ret, _, _ in _returns(stripped.body):
+        for k, s in enumerate(r.slots):
+            if s in r.opt and len(r.slots) == 1:
+                ret.value = ast.copy_location(ast.Constant(None), ret.value)
+            elif s in r.opt:
+                ret.value.elts[k] = ast.copy_location(ast.Constant(None), ret.value.elts[k])
+    if _checked(_codes(compile(t, path, "exec"))[(r.ext.name, _line(r.ext))]):
+        return "O2: the region may read an optional out before binding it"
+    return None
+
+
+def _writes(r: _Reading, c: _Compiled, cl: dict[str, symtable.Symbol]) -> _Writes:
+    """What the extracted function binds (cl: the caller's symbols by name). A name it binds only as the iteration
+    variable of comprehensions, each of which keeps it as its own (CLEARS), is not written by the fragment."""
+    local = {n for n, held in cl.items() if held.is_local()}
     bound = {
-        s.get_name() for s in ext_table.get_symbols() if s.is_local() and (s.is_assigned() or not s.is_parameter())
+        s.get_name() for s in c.ext_table.get_symbols() if s.is_local() and (s.is_assigned() or not s.is_parameter())
     }
-    shared = {s.get_name() for d in _nested(ext_table) for s in d.get_symbols() if s.is_free() and s.is_assigned()}
-    stores: dict[str, list[tuple]] = {}
-    kept: dict[str, list[tuple]] = {}  # per name, the spans of the comprehensions that keep it as their own
-    for i in dis.get_instructions(ext_code):
+    shared = {s.get_name() for d in _nested(c.ext_table) for s in d.get_symbols() if s.is_free() and s.is_assigned()}
+    stores: dict[str, list[_Span]] = {}
+    kept: dict[str, list[_Span]] = {}  # per name, the spans of the comprehensions that keep it as their own
+    for i in dis.get_instructions(c.ext_code):
         if i.opname in STORES or i.opname == CLEARS:
             (kept if i.opname == CLEARS else stores).setdefault(i.argval, []).append(_at(i))
     apart = {n for n, ps in stores.items() if all(any(_within(p, q) for q in kept.get(n, ())) for p in ps)} - shared
-    # a variable the extracted function binds was the caller's in x. A scope of the caller outside the fragment that
-    # reads it from around itself read that variable (a cell of the caller in x; in y the caller names it no more,
-    # and the scope reads a global or a variable further out); a scope made in the fragment that declares it nonlocal
-    # writes the extracted function's variable where in x it wrote the caller's, which the caller still reads
-    gone = ((bound | shared | stores.keys()) - apart) - cl.keys()
-    if lost := _reached_in(caller_table, gone, lambda s: s.is_free() or (s.is_global() and not s.is_declared_global())):
+    binds = bound | shared | stores.keys()
+    return _Writes(
+        binds=binds,
+        stores=stores,
+        local=local,
+        gone=(binds - apart) - cl.keys(),
+        written=sorted((binds - apart) & local | set(r.outs) | set(r.opt.values())),
+    )
+
+
+def _variables_kept(c: _Compiled, w: _Writes) -> str | None:
+    """C2, scopes nested in the caller: a variable the extracted function binds was the caller's in x. A scope of
+    the caller outside the fragment that reads it from around itself read that variable (a cell of the caller in x;
+    in y the caller names it no more, and the scope reads a global or a variable further out); a scope made in the
+    fragment that declares it nonlocal writes the extracted function's variable where in x it wrote the caller's,
+    which the caller still reads."""
+    if lost := _reached_in(c.caller_table, w.gone, _from_around):
         return f"O2: a scope of the caller outside the region reads {min(lost)}, which the helper binds"
-    if held := _reached_in(
-        ext_table, {s.get_name() for s in ext_table.get_symbols() if s.is_local()} & local, symtable.Symbol.is_nonlocal
-    ):
+    own = {s.get_name() for s in c.ext_table.get_symbols() if s.is_local()}
+    if held := _reached_in(c.ext_table, own & w.local, symtable.Symbol.is_nonlocal):
         return f"O2: a scope made in the region declares {min(held)} nonlocal, a local of the caller"
-    written = sorted(((bound | shared | stores.keys()) - apart) & local | set(outs) | set(opt.values()))
-    byvalue = (set(params) & set(caller_code.co_cellvars)) - set(written)
-    fixed = set(params) & set(caller_code.co_freevars)
-    if ((set(params) | set(written)) & (set(caller_code.co_cellvars) | set(caller_code.co_freevars))) - byvalue - fixed:
+    return None
+
+
+def _cells(r: _Reading, c: _Compiled, w: _Writes, y: str, path: str) -> str | None:
+    """C2, cells: a cell of the caller passes by value only when nothing can write it while the fragment runs, and
+    no closure made in the fragment captures a local that x's one cell would have shared with a later store."""
+    params, written = set(r.params), set(w.written)
+    cells, frees = set(c.caller_code.co_cellvars), set(c.caller_code.co_freevars)
+    ext_cells = set(c.ext_code.co_cellvars)
+    byvalue = (params & cells) - written
+    fixed = params & frees
+    if ((params | written) & (cells | frees)) - byvalue - fixed:
         return "O2: a cell shared with a closure outside the region"
     for v in sorted(fixed):
-        if v in bound | shared | stores.keys() or any(
-            s.get_name() == v and s.is_nonlocal() for d in _nested(ext_table) for s in d.get_symbols()
+        if v in w.binds or any(
+            s.get_name() == v and s.is_nonlocal() for d in _nested(c.ext_table) for s in d.get_symbols()
         ):
             return f"O2: the region or a scope nested in it binds {v}, a variable of a function around the caller"
-        if (why := _fixed(st, above, mod, codes, frees, y, path, v)) is not None:
+        if (why := _fixed(r, c, y, path, v)) is not None:
             return why
-    if byvalue:
-        if any(
-            s.get_name() in byvalue and s.is_free() and s.is_assigned()
-            for d in _nested(caller_table)
-            for s in d.get_symbols()
-        ):
-            return "O2: a closure may write a captured local the region reads"
-        t = _facts(y)
-        fn = _CallSite(t, extracted).caller
-        _Plain(byvalue, frees).generic_visit(fn)
-        read: dict[str, set[str]] = {}
-        code = _codes(compile(ast.fix_missing_locations(t), path, "exec"))[(fn.name, _line(fn))]
-        for i in dis.get_instructions(code):
-            if i.argval in byvalue and inside(_at(i)):
-                read.setdefault(i.argval, set()).add(i.opname)
-        if any(read.get(p) != {"LOAD_FAST"} for p in byvalue):
-            return "O2: a captured argument may be unbound at the call"
-    late = {
-        i.argval
-        for i in dis.get_instructions(caller_code)
-        if i.opname in STORES
-        and _at(i)[0] is not None
-        and not inside(_at(i))
-        and (_at(i)[:2] >= site_span[2:] or any(_within(_at(i), q) for q in loops))
-    }
-    if late & set(ext_code.co_cellvars) & local:
+    if byvalue and (why := _bound_at_call(r, c, byvalue, y, path)) is not None:
+        return why
+    loops = [_span(n) for n in r.site.holders() if isinstance(n, LOOPS)]
+    late = set()  # the names the caller stores after the call site or in a loop around it
+    for i in dis.get_instructions(c.caller_code):
+        if i.opname in STORES:
+            p = _at(i)
+            if (
+                p.lineno is not None
+                and not _within(p, r.span)
+                and (p.start >= r.span.end or any(_within(p, q) for q in loops))
+            ):
+                late.add(i.argval)
+    if late & ext_cells & w.local:
         return "O2: a closure made in the region captures a local the caller stores after it or in a loop around it"
     # read from the extracted function alone: the caller may name the local no more
-    if loops and stores.keys() & set(ext_code.co_cellvars):
+    if loops and w.stores.keys() & ext_cells:
         return (
             "O2: a closure made in the region captures a local the region stores, and the region runs again (its "
             "site stands in a loop of its caller)"
         )
-    # C2: liveness after the fragment on every exit, by the del probe
-    if written:
-        made = {p.arg for p in ast.walk(caller.args) if isinstance(p, ast.arg)}
-        # per exit class of the call site: the outs some exit returns as None
-        dead: dict[int | None, set[str]] = {}
-        for c, vals, _, _ in exits:
-            dead.setdefault(c if c in action else None, set()).update(o for o in outs if _none(vals[o]))
-        if falls:
-            dead.setdefault(None, set()).update(outs)
+    return None
 
-        passed = {_span(a) for a in call.args}
 
-        def loads(probe: bool) -> dict:
-            """The caller's reads of `written` outside the call site and as the call's arguments, by (opcode, name,
-            position), with every name of `written` bound at its entry and every optional out bound by the call
-            site; probe: `written` deleted before the call (its arguments read first), and per exit class the outs
-            it returns as None after it."""
-            t = _facts(y)
-            s = _CallSite(t, extracted)
-            # the optional binds end at the call site's `del`, which _facts leaves last of the statements it puts
-            # in its place
-            wide = next(k for k, n in enumerate(s.block[s.i + 1 :], 1) if isinstance(n, ast.Delete)) if binds else 0
-            ts = _tests(s, slots, wide)[:ntests]
-            for k in range(len(binds)):
-                s.block[s.i + 1 + k] = s.block[s.i + 1 + k].body[0]
-            new = lambda n: ast.copy_location(n, s.stmt)
-            name = lambda w, ctx: new(ast.Name(w, ctx))
-            delete = lambda ws: new(ast.Delete([name(w, ast.Del()) for w in sorted(ws)]))
-            if probe:
-                for c, test in ts:
-                    if dead.get(c):
-                        test.body.insert(0, delete(dead[c]))
-                if dead.get(None):
-                    s.block.insert(s.i + wide + len(ts) + 1, delete(dead[None]))
-                pack = new(ast.Assign([name(PACK, ast.Store())], new(ast.Tuple(s.call.args, ast.Load()))))
-                s.call.args = [new(ast.Starred(name(PACK, ast.Load()), ast.Load()))]
-                s.block[s.i : s.i] = [pack, delete(written)]
-            fn, at = s.caller, lambda n: ast.copy_location(n, s.caller.body[0])
-            fn.body[0:0] = [
-                at(ast.Assign([at(ast.Name(w, ast.Store()))], at(ast.Constant(None)))) for w in written if w not in made
-            ]
-            out: dict = {}
-            for i in dis.get_instructions(_codes(compile(t, path, "exec"))[(fn.name, _line(fn))]):
-                if (
-                    i.opname.startswith("LOAD_FAST")
-                    and i.argval in written
-                    and (not inside(_at(i)) or _at(i) in passed)
-                ):
-                    out[(i.opname, i.argval, _at(i))] = out.get((i.opname, i.argval, _at(i)), 0) + 1
-            return out
+def _bound_at_call(r: _Reading, c: _Compiled, byvalue: set[str], y: str, path: str) -> str | None:
+    """C2, cells: a local a closure of the caller captures passes by value (byvalue) when no nested scope writes it
+    and it is bound at the call. This is read from a compilation of the caller whose nested scopes name it otherwise:
+    it is then a plain local, and its load at the call site says so."""
+    if any(
+        s.get_name() in byvalue and s.is_free() and s.is_assigned()
+        for d in _nested(c.caller_table)
+        for s in d.get_symbols()
+    ):
+        return "O2: a closure may write a captured local the region reads"
+    t = _facts(y)
+    fn = _def_at(t, r.site.caller)
+    _Plain(byvalue, c.frees).generic_visit(fn)
+    read: dict[str, set[str]] = {}
+    code = _codes(compile(ast.fix_missing_locations(t), path, "exec"))[(fn.name, _line(fn))]
+    for i in dis.get_instructions(code):
+        if i.argval in byvalue and _within(_at(i), r.span):
+            read.setdefault(i.argval, set()).add(i.opname)
+    if any(read.get(p) != {"LOAD_FAST"} for p in byvalue):
+        return "O2: a captured argument may be unbound at the call"
+    return None
 
-        base = loads(False)
-        if any(k[0] == "LOAD_FAST_CHECK" for k in base):
-            return "O2: a local the region writes is deleted elsewhere in the caller"
-        if loads(True) != base:
-            return "O2: a local the region writes is read after it and not returned (normal or exceptional exit)"
+
+def _name(w: str, ctx: ast.expr_context, where: ast.AST) -> ast.Name:
+    """The name w, placed at `where`."""
+    return ast.copy_location(ast.Name(w, ctx), where)
+
+
+def _delete(ws: set[str] | list[str], where: ast.AST) -> ast.Delete:
+    """`del` of the names ws, placed at `where`."""
+    return ast.copy_location(ast.Delete([_name(w, ast.Del(), where) for w in sorted(ws)]), where)
+
+
+def _reads_of(t: ast.Module, fn: ast.AST, r: _Reading, written: list[str], path: str) -> collections.Counter:
+    """The reads of `written` by fn, the caller in t (y's tree with a probe's statements), outside the call site and
+    as the call's arguments, counted by (opcode, name, position)."""
+    passed = {_span(a) for a in r.site.call.args}
+    out: collections.Counter = collections.Counter()
+    for i in dis.get_instructions(_codes(compile(t, path, "exec"))[(fn.name, _line(fn))]):
+        if i.opname.startswith("LOAD_FAST") and i.argval in written:
+            p = _at(i)
+            if not _within(p, r.span) or p in passed:
+                out[(i.opname, i.argval, p)] += 1
+    return out
+
+
+def _dead_after(r: _Reading, exits: list[_Exit], falls: bool, written: list[str], y: str, path: str) -> str | None:
+    """C2, liveness after the fragment on every exit, by the del probe: nothing the fragment writes is read after
+    it, on a normal or an exceptional exit, except what the extracted function returns by name. The caller's reads of
+    `written` are taken twice, with every name of `written` bound at its entry and every optional out bound by the
+    call site: as y has them, and with `written` deleted before the call (its arguments read first) and, per exit
+    class, the outs it returns as None deleted after it. No read may differ."""
+    # per exit class of the call site: the outs some exit returns as None
+    dead: dict[int | None, set[str]] = {}
+    for e in exits:
+        dead.setdefault(e.cls if e.cls in r.action else None, set()).update(o for o in r.outs if _none(e.vals[o]))
+    if falls:
+        dead.setdefault(None, set()).update(r.outs)
+    t = _facts(y)
+    s = _CallSite(t, r.ext.name)
+    # the optional binds end at the call site's `del`, which _facts leaves last of the statements it puts in its
+    # place
+    wide = next(k for k, n in enumerate(s.block[s.i + 1 :], 1) if isinstance(n, ast.Delete)) if r.binds else 0
+    ts = _tests(s, r.slots, wide)[: len(r.tests)]
+    for k in range(len(r.binds)):
+        s.block[s.i + 1 + k] = s.block[s.i + 1 + k].body[0]
+    fn = s.caller
+    head, made = fn.body[0], _parameters(fn)
+    fn.body[0:0] = [
+        ast.copy_location(ast.Assign([_name(w, ast.Store(), head)], ast.copy_location(ast.Constant(None), head)), head)
+        for w in written
+        if w not in made
+    ]
+    base = _reads_of(t, fn, r, written, path)
+    if any(opname == "LOAD_FAST_CHECK" for opname, _, _ in base):
+        return "O2: a local the region writes is deleted elsewhere in the caller"
+    # the probe, on the same tree: the caller's body may have grown before the call site
+    for cls, test in ts:
+        if dead.get(cls):
+            test.body.insert(0, _delete(dead[cls], s.stmt))
+    i = s.block.index(s.stmt)
+    if dead.get(None):
+        s.block.insert(i + wide + len(ts) + 1, _delete(dead[None], s.stmt))
+    packed = ast.copy_location(ast.Tuple(s.call.args, ast.Load()), s.stmt)
+    pack = ast.copy_location(ast.Assign([_name(PACK, ast.Store(), s.stmt)], packed), s.stmt)
+    s.call.args = [ast.copy_location(ast.Starred(_name(PACK, ast.Load(), s.stmt), ast.Load()), s.stmt)]
+    s.block[i:i] = [pack, _delete(written, s.stmt)]
+    if _reads_of(t, fn, r, written, path) != base:
+        return "O2: a local the region writes is read after it and not returned (normal or exceptional exit)"
     return None
 
 
@@ -1569,7 +1881,7 @@ def _leaves(body: list[ast.stmt]) -> bool:
     return isinstance(s, (*JUMPS, ast.Raise))
 
 
-def _chained(ifs: list) -> ast.If | str:
+def _chained(ifs: list[ast.stmt]) -> ast.If | str:
     """A sequence of `if` statements as the one chain it is when every arm of each but the last leaves (the statement
     after it then runs exactly where its else would: it is the chain's next arm); else why it is none. The nodes of
     the sequence are changed."""
@@ -1627,6 +1939,16 @@ def _plain(x: str, path: str, fn: ast.AST, name: str) -> bool:
     )
 
 
+def _among(qs: list[ast.pattern], s: str) -> list[ast.expr]:
+    """`s in (v, ...)` where every pattern of qs is a str or int literal, no test where one is not."""
+    if not all(
+        isinstance(q, ast.MatchValue) and isinstance(q.value, ast.Constant) and type(q.value.value) in (str, int)
+        for q in qs
+    ):
+        return []
+    return [ast.Compare(ast.Name(s, ast.Load()), [ast.In()], [ast.Tuple([q.value for q in qs], ast.Load())])]
+
+
 def _reads(p: ast.pattern, s: str) -> list[ast.expr]:
     """The tests of a name s that `case p` is, by the language's rules (PEP 634), each exactly: a value pattern is
     `s == v`, a singleton pattern `s is c`, an or-pattern of such the `or` of their tests in order. Where every value
@@ -1634,19 +1956,12 @@ def _reads(p: ast.pattern, s: str) -> list[ast.expr]:
     for these two types an identical item is equal with no call, and `item == s` runs what `s == item` runs (the
     literal's own comparison answers only for its own type, and a subclass of it is asked first on either side). No
     test for any other pattern (a wildcard, a capture, a sequence, a mapping, a class: they bind, or test more)."""
-    name = lambda: ast.Name(s, ast.Load())
-    plain = lambda q: (
-        isinstance(q, ast.MatchValue) and isinstance(q.value, ast.Constant) and type(q.value.value) in (str, int)
-    )
-    member = lambda qs: (
-        [ast.Compare(name(), [ast.In()], [ast.Tuple([q.value for q in qs], ast.Load())])] * all(map(plain, qs))
-    )
     if isinstance(p, ast.MatchValue):
-        return [ast.Compare(name(), [ast.Eq()], [p.value]), *member([p])]
+        return [ast.Compare(ast.Name(s, ast.Load()), [ast.Eq()], [p.value]), *_among([p], s)]
     if isinstance(p, ast.MatchSingleton):
-        return [ast.Compare(name(), [ast.Is()], [ast.Constant(p.value)])]
+        return [ast.Compare(ast.Name(s, ast.Load()), [ast.Is()], [ast.Constant(p.value)])]
     if isinstance(p, ast.MatchOr) and all(isinstance(q, ast.MatchValue | ast.MatchSingleton) for q in p.patterns):
-        return [ast.BoolOp(ast.Or(), [_reads(q, s)[0] for q in p.patterns]), *member(p.patterns)]
+        return [ast.BoolOp(ast.Or(), [_reads(q, s)[0] for q in p.patterns]), *_among(p.patterns, s)]
     return []
 
 
@@ -1682,6 +1997,68 @@ def _ladder(xs: list, ys: list, x: str, path: str, fn: ast.AST) -> str | None:
     return None if _plain(x, path, fn, m.subject.id) else "N2: the subject is not a plain local of its function"
 
 
+def _split(xs: list, ys: list) -> str | None:
+    """y's sequence of `if` statements as one chain is x's statement."""
+    if len(xs) != 1 or len(ys) < 2:
+        return "N1: the delta is not one statement of x for several of y"
+    if isinstance(chain := _chained(ys), str):
+        return chain
+    return None if _same(chain, xs[0], []) else "N1: y's run as one chain is not x's statement"
+
+
+def _all_of(vs: list[ast.expr]) -> ast.expr:
+    """The conjunction of the operands vs."""
+    return vs[0] if len(vs) == 1 else ast.BoolOp(ast.And(), vs)
+
+
+def _conjunction(a: ast.AST | None, b: ast.AST | None) -> str | None:
+    """y's `if a and b` (b), split at one of its `and`s into an `if` holding only an `if`, neither with an else, is
+    x's (a)."""
+    if not (isinstance(b, ast.If) and isinstance(b.test, ast.BoolOp) and isinstance(b.test.op, ast.And)):
+        return "N1: y's delta is not an if on a conjunction"
+    vs = b.test.values
+    if any(_same(ast.If(_all_of(vs[:j]), [ast.If(_all_of(vs[j:]), b.body, [])], []), a, []) for j in range(1, len(vs))):
+        return None
+    return "N1: no split of y's conjunction into an if holding only an if is x"
+
+
+def _is_not_none(t: ast.expr) -> bool:
+    """t is a test `e is not None`."""
+    return (
+        isinstance(t, ast.Compare) and len(t.ops) == 1 and isinstance(t.ops[0], ast.IsNot) and _none(t.comparators[0])
+    )
+
+
+def _is_none(t: ast.Compare) -> ast.Compare:
+    """`e is None` for the test t on e."""
+    return ast.Compare(t.left, [ast.Is()], t.comparators)
+
+
+def _swap(a: ast.AST | None, b: ast.AST | None) -> str | None:
+    """y's `o if e is not None else v` (b) as `v if e is None else o` is x's (a)."""
+    if not (isinstance(b, ast.IfExp) and _is_not_none(b.test)):
+        return "N1: y's delta is not a conditional expression on `is not None`"
+    if _same(ast.IfExp(_is_none(b.test), b.orelse, b.body), a, []):
+        return None
+    return "N1: y's arms swapped back under `is None` are not x"
+
+
+def _default(a: ast.AST | None, b: ast.AST | None, x: str, path: str, fn: ast.AST) -> str | None:
+    """y's `s = s if s is not None else d` (b) as `if s is None: s = d` is x's (a); s is a plain local of fn."""
+    if not (
+        isinstance(b, ast.Assign)
+        and len(b.targets) == 1
+        and isinstance(t := b.targets[0], ast.Name)
+        and isinstance(e := b.value, ast.IfExp)
+        and _is_not_none(e.test)
+        and all(isinstance(n, ast.Name) and n.id == t.id for n in (e.test.left, e.body))
+    ):
+        return "N1: y's delta is not `s = s if s is not None else d`"
+    if not _same(ast.If(_is_none(e.test), [ast.Assign(b.targets, e.orelse)], []), a, []):
+        return "N1: `if s is None: s = d` is not x"
+    return None if _plain(x, path, fn, t.id) else "N2: the target is not a plain local of its function"
+
+
 def _syntax(x: str, y: str, path: str, function: str, rule: str) -> str | None:
     """A local syntax transformation from x to y of file `path`. Inverse transformation: x and y differ at one
     place, in the own code of `function`, and the inverse of `rule` applied to y there gives x. Equivalence
@@ -1693,48 +2070,18 @@ def _syntax(x: str, y: str, path: str, function: str, rule: str) -> str | None:
     scopes = [n for n in above if isinstance(n, (*FUNCS, ast.ClassDef))]
     if not scopes or not isinstance(fn := scopes[-1], FUNCS) or ".".join(n.name for n in scopes) != function:
         return "N1: the delta is not in the move's unit's own code"
+    # the one node of x and the one of y that differ, where there is one of each
     a, b = (xs[0], ys[0]) if len(xs) == len(ys) == 1 else (None, None)
-    none = lambda t, op: (
-        isinstance(t, ast.Compare) and len(t.ops) == 1 and isinstance(t.ops[0], op) and _none(t.comparators[0])
-    )
-    undone = lambda t: ast.Compare(t.left, [ast.Is()], t.comparators)
     if rule == "ladder":
         return _ladder(xs, ys, x, path, fn)
     if rule == "split":
-        if len(xs) != 1 or len(ys) < 2:
-            return "N1: the delta is not one statement of x for several of y"
-        if isinstance(chain := _chained(ys), str):
-            return chain
-        return None if _same(chain, xs[0], []) else "N1: y's run as one chain is not x's statement"
+        return _split(xs, ys)
     if rule == "conjunction":
-        if not (isinstance(b, ast.If) and isinstance(b.test, ast.BoolOp) and isinstance(b.test.op, ast.And)):
-            return "N1: y's delta is not an if on a conjunction"
-        vs = b.test.values
-        part = lambda v: v[0] if len(v) == 1 else ast.BoolOp(ast.And(), v)
-        if any(_same(ast.If(part(vs[:j]), [ast.If(part(vs[j:]), b.body, [])], []), a, []) for j in range(1, len(vs))):
-            return None
-        return "N1: no split of y's conjunction into an if holding only an if is x"
+        return _conjunction(a, b)
     if rule == "swap":
-        if not (isinstance(b, ast.IfExp) and none(b.test, ast.IsNot)):
-            return "N1: y's delta is not a conditional expression on `is not None`"
-        return (
-            None
-            if _same(ast.IfExp(undone(b.test), b.orelse, b.body), a, [])
-            else "N1: y's arms swapped back under `is None` are not x"
-        )
+        return _swap(a, b)
     if rule == "default":
-        if not (
-            isinstance(b, ast.Assign)
-            and len(b.targets) == 1
-            and isinstance(t := b.targets[0], ast.Name)
-            and isinstance(e := b.value, ast.IfExp)
-            and none(e.test, ast.IsNot)
-            and all(isinstance(n, ast.Name) and n.id == t.id for n in (e.test.left, e.body))
-        ):
-            return "N1: y's delta is not `s = s if s is not None else d`"
-        if not _same(ast.If(undone(e.test), [ast.Assign(b.targets, e.orelse)], []), a, []):
-            return "N1: `if s is None: s = d` is not x"
-        return None if _plain(x, path, fn, t.id) else "N2: the target is not a plain local of its function"
+        return _default(a, b, x, path, fn)
     if rule == "return":
         if (
             ys
@@ -1749,37 +2096,24 @@ def _syntax(x: str, y: str, path: str, function: str, rule: str) -> str | None:
     return "unknown notation rule"
 
 
-@functools.lru_cache(maxsize=4096)
-def _parses(text: str) -> None:
-    """text is a program of this interpreter (SyntaxError when not), read once per text."""
-    _parsed(text)
-
-
-def check(x: dict[str, str], y: dict[str, str], transformation: object, context: dict[str, str]) -> str | None:
+def check(x: dict[str, str], y: dict[str, str], transformation: _Transformation, context: dict[str, str]) -> str | None:
     """None when y behaves as x does by `transformation` (module docstring: C1 to C4 for an Extract Function
     refactoring, the inverse transformation and the rule's equivalence condition for a local syntax transformation)
     beside the program's unchanged files `context` (assumption A2); else the reason it is refused."""
     if x.keys() != y.keys() or any(x[f] != y[f] for f in x if f != transformation.path):
         return "O1: a file other than the move's changed"
+    path = transformation.path
     try:
-        for t in x.values():
-            _parses(t)
+        for t in x.values():  # every file of x is a program of this interpreter (SyntaxError when not)
+            _scan(t)
         if (why := _observers(x)) is not None:
             return f"channel: {why}"
         if transformation.kind == "notation":
-            return _syntax(
-                x[transformation.path],
-                y[transformation.path],
-                transformation.path,
-                transformation.unit,
-                transformation.rule,
-            )
+            return _syntax(x[path], y[path], path, transformation.unit, transformation.rule)
         if transformation.kind != "outline":
             return "unknown move kind"
         if any(transformation.helper in _vocabulary(t) for t in context.values()):
             return "O3: the helper's name is not fresh"
-        return _extraction(
-            x[transformation.path], y[transformation.path], transformation.path, transformation.helper, x, context
-        )
+        return _extraction(x[path], y[path], path, transformation.helper, x, context)
     except SyntaxError as e:
         return f"O1: {e.msg}"

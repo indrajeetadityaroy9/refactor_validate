@@ -8,7 +8,7 @@
 and the version after, and writes the result into the directory only if its cost is lower and no test gives a
 different result (reval.core.pipeline). It prints the cost before and after, the transformations by kind, the tests
 compared, and whether the result was committed. Its exit status is 0 whether or not anything changed; only an error
-makes it non-zero.
+makes it non-zero. CMD is a program and its arguments, written as on a command line; it is run without a shell.
 
 `hook` is `apply` on the directory that a harness's hook payload names (reval.plugin.hooks): Claude Code's at the end
 of a session, or of every turn when configured with --every-turn; Codex's at the end of every turn, the one event it
@@ -21,11 +21,11 @@ from __future__ import annotations
 import argparse
 import difflib
 import json
-import os
 import signal
 import sys
 import tempfile
 from pathlib import Path
+from types import FrameType
 
 from reval.core import pipeline
 from reval.plugin import hooks
@@ -34,18 +34,16 @@ from reval.plugin.workspace import PYTEST, Workspace
 COST = {"X": "excess_complexity", "W": "flagged_lines", "N": "size"}  # the pipeline's record keys, in the paper's terms
 
 
-def apply(root: Path, since: str | None, tests: str | None, python: tuple[int, int], dry_run: bool = False) -> dict:
+def apply(root: Path, since: str | None, tests: str | None, python: tuple[int, int], dry_run: bool) -> dict:
     """Applies ReVal once to the directory root (the arguments: reval.plugin.workspace.Workspace) and returns the
     report: the costs before and after, the transformations by kind, the regression test check, the changed files,
     and whether they were written (if not, the reason). dry_run: nothing is written, and the report has the diff.
     The copies are made beside the directory, where the configuration files above it apply to them as they do to
-    it, or in the system's temporary directory when that place is not writable; none outlives the call."""
+    it; none outlives the call."""
     root = root.resolve(strict=True)
     if not root.is_dir():
         raise NotADirectoryError(root)
-    with tempfile.TemporaryDirectory(
-        dir=root.parent if os.access(root.parent, os.W_OK) else None, prefix=".reval-"
-    ) as scratch:
+    with tempfile.TemporaryDirectory(dir=root.parent, prefix=".reval-") as scratch:
         workspace = Workspace(root, Path(scratch), since, tests, python)
         b = workspace.state()
         record = pipeline.apply(workspace, b)
@@ -60,6 +58,9 @@ def apply(root: Path, since: str | None, tests: str | None, python: tuple[int, i
         else:
             reason = None if workspace.commit(b) else "the workspace was edited during the check"
     changed = workspace.changed if accepted else {}
+    tested = None
+    if check is not None:
+        tested = {"compared": check["tests"], "differing": check["differ"], "volatile": check["volatile"]}
     report = {
         "workspace": str(root),
         "committed": reason is None,
@@ -69,9 +70,9 @@ def apply(root: Path, since: str | None, tests: str | None, python: tuple[int, i
         "transformations": {
             "extract function" if kind == "outline" else f"syntax: {kind}": n for kind, n in record["host"].items()
         },
-        "tests": check and {"compared": check["tests"], "differing": check["differ"], "volatile": check["volatile"]},
+        "tests": tested,
         "files": sorted(changed),
-        "seconds": round(record["secs"], 3),
+        "seconds": record["secs"],
     }
     if dry_run:
         report["diff"] = "\n".join(
@@ -128,8 +129,8 @@ def parser() -> argparse.ArgumentParser:
     tests.add_argument(
         "--tests",
         metavar="CMD",
-        help="the shell command that runs the workspace's tests, from the "
-        f"workspace root (default, when the workspace has test files: {PYTEST})",
+        help="the command that runs the workspace's tests, from the workspace root: a program and its arguments, "
+        f"run without a shell (default, when the workspace has test files: {PYTEST})",
     )
     tests.add_argument("--no-tests", dest="tests", action="store_const", const="", help="run no test")
     options.add_argument(
@@ -163,9 +164,9 @@ def parser() -> argparse.ArgumentParser:
         "--print-config",
         action="store_true",
         help="print the harness configuration that installs the hook with the given options, and do nothing else. "
-        "Claude Code: the SessionEnd event, whose hooks get at most 60 seconds, so the hook runs with --no-tests "
-        "(a result is committed without the regression test check) unless --tests is given. Codex: notify, which "
-        "runs at the end of every turn",
+        f"Claude Code: the SessionEnd event, whose hooks get at most {hooks.SESSION_END_TIMEOUT} seconds, so the "
+        "hook runs with --no-tests (a result is committed without the regression test check) unless --tests is "
+        "given. Codex: notify, which runs at the end of every turn",
     )
     h.add_argument(
         "--every-turn",
@@ -189,23 +190,30 @@ def run(argv: list[str]) -> None:
         root = hooks.directory(args.harness, args.payload if args.harness == "codex" else sys.stdin.read())
         if root is None:
             return
-        report = apply(root, args.since, args.tests, args.python)
+        report = apply(root, args.since, args.tests, args.python, dry_run=False)
         print(render(report), file=sys.stderr)
         if args.harness == "claude-code" and report["committed"]:
             print(hooks.claude_code_output(f"ReVal refactored {', '.join(report['files'])}: {cost_change(report)}"))
 
 
-def main(argv: list[str] | None = None) -> int:
-    """The exit status of `reval` with the arguments argv (default: the command line's)."""
-    argv = sys.argv[1:] if argv is None else argv
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # a terminated run still removes its copies
+def terminate(signum: int, frame: FrameType | None) -> None:
+    """The handler of a termination signal: the run ends as an exit that names the signal, so that the copies are
+    removed on the way out."""
+    sys.exit(signal.strsignal(signum))
+
+
+def main() -> int:
+    """Runs `reval` with the command line's arguments; the exit status of a run that raised nothing."""
+    argv = sys.argv[1:]
+    hook = argv[:1] == ["hook"]
+    signal.signal(signal.SIGTERM, terminate)
     try:
         run(argv)
     except Exception as e:
-        if argv[:1] != ["hook"]:
+        if not hook:
             raise
         print(f"reval hook: {type(e).__name__}: {e}", file=sys.stderr)
-    except SystemExit:  # argparse has reported the error on stderr
-        if argv[:1] != ["hook"]:
+    except SystemExit:  # argparse has reported the error on stderr, or the run was terminated
+        if not hook:
             raise
     return 0

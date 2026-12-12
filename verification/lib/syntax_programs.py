@@ -1,13 +1,15 @@
 """Generated programs for the differential test of the local syntax transformations (syntax_differential.py):
-program(family, seed) is one self-contained program, deterministic in its seed, that holds statements of one rule
+program(family, seed, parameters) is one self-contained program, deterministic in its seed, that holds statements of
+one rule
 (ladder, split, conjunction, swap, default, return; src/reval/core/syntax.py) in forms the rule applies to and in forms
 it must not touch, and drives them over values chosen to tell the two forms apart: objects with their own `__eq__`
 (scripted answers, NotImplemented, a result with its own truth, an exception, always True), `__bool__` and `__hash__`,
 subclasses of str and int that override `__eq__`, a NaN, class constants read through a logging property and one that is
 missing, names that may be unbound, a global and a captured subject. Every call's result or exception and every effect
-in order (LOG) is printed; one program in eight ends on an uncaught exception (its exit status and last stderr line are
-compared too)."""
+in order (LOG) is printed; some programs (Parameters.uncaught_every) end on an uncaught exception (the exit status and
+the last stderr line are compared too)."""
 
+import dataclasses
 import random
 
 PRELUDE = '''import sys
@@ -243,30 +245,150 @@ UNFIT = [
 ]
 
 
-def _test(r, s, unfit):
+@dataclasses.dataclass(frozen=True, slots=True)
+class Parameters:
+    """What the distribution of the generated programs depends on, beside the rule and the seed. The values are those
+    of the corpus the results were obtained on: another value gives other programs. A tuple with an entry repeated is
+    a uniform draw from it, so the repeats are the entry's weight; a float is a probability."""
+
+    # every program
+    values: int = 9  # the values of VALUES a program is driven over
+    uncaught_every: int = 8  # a program whose seed is a multiple of it ends on an uncaught exception
+    # the body of an arm (ladder, split)
+    arm_test_comment: float = 0.1  # a comment stands after the arm's test, on its line
+    arm_log: float = 0.3  # the body starts with a logging call
+    arm_comment: float = 0.12  # it holds a comment line
+    arm_multiline: float = 0.1  # it holds a string literal over three lines
+    arm_rebinds: float = 0.15  # it rebinds the subject
+    arm_yields: float = 0.4  # in a generator: it yields
+    arm_nested: float = 0.12  # it holds an if/elif of its own, whose arms return
+    arm_ends: tuple[str, ...] = ("ret", "ret", "ret", "raise")  # how it leaves; in a loop, break and continue as well
+    arm_fall_effect: float = 0.5  # where it falls through instead: it appends to `out` first
+    # ladder
+    ladder_subjects: tuple[str, ...] = ("s", "s", "s", "op", "kind")  # the name of the subject
+    ladder_unfit: tuple[float, ...] = (0.0, 0.0, 0.0, 0.1, 0.3)  # per program: the probability that a test is of UNFIT
+    ladder_shapes: tuple[str, ...] = (  # what the subject is (a parameter, a loop variable, ...) and where f stands
+        "param",
+        "param",
+        "param",
+        "loop",
+        "loop",
+        "local",
+        "unbound",
+        "global",
+        "cell",
+        "method",
+        "gen",
+        "nested",
+    )
+    ladder_alternatives: tuple[int, ...] = (1, 1, 1, 2, 3)  # the comparisons of FIT joined by `or` in a test
+    ladder_statements: tuple[int, ...] = (1, 1, 2, 2, 3)  # the if statements of a ladder, one after another
+    ladder_leave: float = 0.8  # no arm of a statement may fall through
+    ladder_arms: tuple[int, ...] = (1, 1, 2, 3, 4)  # the arms of a statement that test the subject
+    ladder_comment: float = 0.1  # a comment line stands before an arm
+    ladder_else: float = 0.2  # the statement ends in an `else`
+    ladder_else_or_other: float = 0.35  # it ends in an `else`, or else in an arm that tests another variable
+    ladder_second_other: float = 0.5  # that arm is followed by a second one
+    ladder_blank: float = 0.1  # a blank line follows the statement
+    ladder_end: float = 0.5  # a statement follows the ladder
+    # conjunction
+    conjunction_statements: tuple[int, ...] = (1, 2, 3)  # the nested pairs of `if` of a program
+    conjunction_kinds: tuple[str, ...] = (  # a pair the rule applies to (fit), or one of the forms it must not touch
+        "fit",
+        "fit",
+        "fit",
+        "fit",
+        "elif",
+        "else_in",
+        "else_out",
+        "two",
+        "three",
+    )
+    conjunction_outer_comment: float = 0.15  # a comment stands on the outer test's line
+    conjunction_between: float = 0.1  # a comment line stands between the two tests
+    conjunction_inner_comment: float = 0.15  # a comment stands on the inner test's line
+    conjunction_multiline: float = 0.3  # the body holds a string literal over three lines
+    conjunction_return: float = 0.2  # the body returns
+    # swap
+    swap_generator: float = 0.15  # f is a generator: a subject may then be a yield
+    swap_statements: tuple[int, ...] = (1, 1, 2, 3)  # the conditional expressions of a program
+    swap_operators: tuple[str, ...] = ("is", "is", "is", "is", "is", "==", "is not")  # the comparison with None
+    # default
+    default_targets: tuple[str, ...] = ("s", "s", "acc", "value")  # the name of the target
+    default_shapes: tuple[str, ...] = (  # what the target is
+        "param",
+        "param",
+        "param",
+        "local",
+        "unbound",
+        "global",
+        "cell",
+        "attr",
+        "item",
+        "class",
+        "gen",
+    )
+    default_operators: tuple[str, ...] = ("is", "is", "is", "is", "is", "is", "==")  # the comparison with None
+    default_shown: float = 0.8  # the target is shown after the statement
+    default_again: float = 0.3  # a second such statement follows
+    # return
+    return_functions: tuple[int, ...] = (1, 2, 3)  # the functions of a program
+    return_kinds: tuple[
+        str, ...
+    ] = (  # where the function's `return None` stands, and the forms the rule must not touch
+        "plain",
+        "plain",
+        "plain",
+        "gen",
+        "method",
+        "nested",
+        "inner_if",
+        "middle",
+        "only",
+        "value",
+        "bare",
+        "try",
+        "comment",
+        "loop",
+        "async",
+    )
+    # split
+    split_loop: float = 0.3  # the chains stand in a loop
+    split_statements: tuple[int, ...] = (1, 1, 2)  # the if statements of a program, one after another
+    split_leave: float = 0.85  # no arm of a statement may fall through
+    split_arms: tuple[int, ...] = (2, 2, 3, 4, 5)  # the arms of a statement
+    split_arm_leaves: float = 0.7  # where arms may fall through: this one may not
+    split_else: float = 0.4  # the statement ends in an `else`
+    split_else_leaves: float = 0.5  # that `else` may not fall through
+    split_mid: float = 0.3  # a statement follows the if statement
+
+
+def _test(r: random.Random, p: Parameters, s: str, unfit: float) -> str:
+    """A test of a ladder's arm on the subject s."""
     if r.random() < unfit:
         return r.choice(UNFIT).format(s=s)
-    k = r.choice([1, 1, 1, 2, 3])
+    k = r.choice(p.ladder_alternatives)
     return " or ".join(r.choice(FIT).format(s=s) for _ in range(k))
 
 
-def _body(r, s, ind, i, leave, loop, gen):
-    """Lines of one arm's body: leave: it must not fall through."""
+def _body(r: random.Random, p: Parameters, s: str, ind: str, i: int, leave: bool, loop: bool, gen: bool) -> list[str]:
+    """Lines of the body of arm i at indent ind; leave: it must not fall through; loop, gen: it stands in a loop, in a
+    generator."""
     out = []
-    if r.random() < 0.3:
+    if r.random() < p.arm_log:
         out.append(f"{ind}log('in{i}')")
-    if r.random() < 0.12:
+    if r.random() < p.arm_comment:
         out.append(f"{ind}# a comment in arm {i}")
-    if r.random() < 0.1:
+    if r.random() < p.arm_multiline:
         out += [f'{ind}log("""arm {i}', "  two lines", f'{ind}    """)']
-    if r.random() < 0.15:
+    if r.random() < p.arm_rebinds:
         out.append(f"{ind}{s} = {r.choice(VALUES)}")
-    if gen and r.random() < 0.4:
+    if gen and r.random() < p.arm_yields:
         out.append(f"{ind}yield 'y{i}'")
-    if r.random() < 0.12:
+    if r.random() < p.arm_nested:
         t = r.choice(["u", s])
         out += [f"{ind}if {t} == 1:", f"{ind}    return 'n{i}a'", f"{ind}elif {t} == 2:", f"{ind}    return 'n{i}b'"]
-    kinds = ["ret", "ret", "ret", "raise"] + ["cont", "brk"] * loop + ["fall"] * (not leave)
+    kinds = [*p.arm_ends] + ["cont", "brk"] * loop + ["fall"] * (not leave)
     k = r.choice(kinds)
     if k == "ret":
         out.append(f"{ind}return {r.choice([repr(f'v{i}'), f'log({i})', s, 'None', '(yield 0)' if gen else '0'])}")
@@ -276,47 +398,46 @@ def _body(r, s, ind, i, leave, loop, gen):
         out.append(f"{ind}continue")
     elif k == "brk":
         out.append(f"{ind}break")
-    elif all(x.lstrip().startswith("#") for x in out) or r.random() < 0.5:
+    elif all(x.lstrip().startswith("#") for x in out) or r.random() < p.arm_fall_effect:
         out.append(f"{ind}out.append('f{i}')")
     return out
 
 
-def _ladder(r, s, ind, loop, gen, unfit):
+def _ladder(r: random.Random, p: Parameters, s: str, ind: str, loop: bool, gen: bool, unfit: float) -> list[str]:
     """Lines of one ladder on s at indent ind: statements, each a chain of arms; between statements the arms may
     leave or not."""
     lines, i = [], 0
-    for _ in range(r.choice([1, 1, 2, 2, 3])):
-        leave = r.random() < 0.8
-        arms = r.choice([1, 1, 2, 3, 4])
+    for _ in range(r.choice(p.ladder_statements)):
+        leave = r.random() < p.ladder_leave
+        arms = r.choice(p.ladder_arms)
         for a in range(arms):
-            if r.random() < 0.1:
+            if r.random() < p.ladder_comment:
                 lines.append(f"{ind}# before arm {i}")
-            t = _test(r, s, unfit)
-            lines.append(f"{ind}{'elif' if a else 'if'} {t}:" + ("  # arm" if r.random() < 0.1 else ""))
-            lines += _body(r, s, ind + "    ", i, leave, loop, gen)
+            t = _test(r, p, s, unfit)
+            lines.append(f"{ind}{'elif' if a else 'if'} {t}:" + ("  # arm" if r.random() < p.arm_test_comment else ""))
+            lines += _body(r, p, s, ind + "    ", i, leave, loop, gen)
             i += 1
         tail = r.random()
-        if tail < 0.2:
+        if tail < p.ladder_else:
             lines.append(f"{ind}else:")
-            lines += _body(r, s, ind + "    ", i, leave, loop, gen)
-        elif tail < 0.35:
+            lines += _body(r, p, s, ind + "    ", i, leave, loop, gen)
+        elif tail < p.ladder_else_or_other:
             lines.append(f"{ind}elif t:")
-            lines += _body(r, s, ind + "    ", i, leave, loop, gen)
-            if r.random() < 0.5:
+            lines += _body(r, p, s, ind + "    ", i, leave, loop, gen)
+            if r.random() < p.ladder_second_other:
                 lines.append(f"{ind}elif u == 3:")
-                lines += _body(r, s, ind + "    ", i + 1, leave, loop, gen)
+                lines += _body(r, p, s, ind + "    ", i + 1, leave, loop, gen)
         i += 2
-        if r.random() < 0.1:
+        if r.random() < p.ladder_blank:
             lines.append("")
     return lines
 
 
-def ladder(r):
-    s = r.choice(["s", "s", "s", "op", "kind"])
-    unfit = r.choice([0.0, 0.0, 0.0, 0.1, 0.3])
-    shape = r.choice(
-        ["param", "param", "param", "loop", "loop", "local", "unbound", "global", "cell", "method", "gen", "nested"]
-    )
+def ladder(r: random.Random, p: Parameters) -> tuple[list[str], list[str]]:
+    """(the lines of a function f with a ladder on a subject, the lines that drive it)."""
+    s = r.choice(p.ladder_subjects)
+    unfit = r.choice(p.ladder_unfit)
+    shape = r.choice(p.ladder_shapes)
     gen, loop = shape == "gen", shape == "loop"
     head, pre, call = f"def f({s}, t, u):", [], "f(v, t, u)"
     if shape == "loop":
@@ -331,10 +452,10 @@ def ladder(r):
     elif shape == "cell":
         pre = ["    def peek():", f"        return {s}"]
     ind = "        " if loop else "    "
-    body = ["    out = []", *pre, *_ladder(r, s, ind, loop, gen, unfit)]
+    body = ["    out = []", *pre, *_ladder(r, p, s, ind, loop, gen, unfit)]
     if loop:
         body.append(f"        out.append(('step', show({s})))")
-    if r.random() < 0.5:
+    if r.random() < p.ladder_end:
         body.append("    out.append('end')")
     body.append(r.choice(["    return out", "    return None", "    return out, t"]))
     fn = [head, *body]
@@ -376,22 +497,23 @@ TESTS = [
 ]
 
 
-def conjunction(r):
+def conjunction(r: random.Random, p: Parameters) -> tuple[list[str], list[str]]:
     lines = ["def f(a, b, c):", "    out = []"]
-    for i in range(r.choice([1, 2, 3])):
+    for i in range(r.choice(p.conjunction_statements)):
         A, B = r.choice(TESTS), r.choice(TESTS)
-        kind = r.choice(["fit", "fit", "fit", "fit", "elif", "else_in", "else_out", "two", "three"])
+        kind = r.choice(p.conjunction_kinds)
         ind = "    "
         if kind == "elif":
             lines += [f"{ind}if e('pre{i}', c):", f"{ind}    out.append('pre{i}')"]
-        lines.append(f"{ind}{'elif' if kind == 'elif' else 'if'} {A}:" + ("  # outer" if r.random() < 0.15 else ""))
-        if r.random() < 0.1:
+        outer = "  # outer" if r.random() < p.conjunction_outer_comment else ""
+        lines.append(f"{ind}{'elif' if kind == 'elif' else 'if'} {A}:" + outer)
+        if r.random() < p.conjunction_between:
             lines.append(f"{ind}    # between")
-        lines.append(f"{ind}    if {B}:" + ("  # inner" if r.random() < 0.15 else ""))
+        lines.append(f"{ind}    if {B}:" + ("  # inner" if r.random() < p.conjunction_inner_comment else ""))
         lines.append(f"{ind}        out.append('body{i}')")
-        if r.random() < 0.3:
+        if r.random() < p.conjunction_multiline:
             lines += [f'{ind}        out.append("""x', "    y", '""")']
-        if r.random() < 0.2:
+        if r.random() < p.conjunction_return:
             lines.append(f"{ind}        return out")
         if kind == "three":
             lines += [f"{ind}        if {r.choice(TESTS)}:", f"{ind}            out.append('deep{i}')"]
@@ -470,11 +592,11 @@ PLACES = [
 ]
 
 
-def swap(r):
+def swap(r: random.Random, p: Parameters) -> tuple[list[str], list[str]]:
     lines = ["class H:", "    v = None", "", "", "h = H()", "", "", "def f(a, b):", "    out = []", "    r = None"]
-    gen = r.random() < 0.15
-    for _ in range(r.choice([1, 1, 2, 3])):
-        op = r.choice(["is", "is", "is", "is", "is", "==", "is not"])
+    gen = r.random() < p.swap_generator
+    for _ in range(r.choice(p.swap_statements)):
+        op = r.choice(p.swap_operators)
         x = f"{r.choice(ARMS)} if {r.choice(SUBJECTS[:-1] + SUBJECTS[-1:] * gen)} {op} None else {r.choice(ARMS)}"
         lines += (
             r.choice([q for q in PLACES if not gen or ("lambda" not in q and " for _ " not in q)])
@@ -491,9 +613,10 @@ def swap(r):
     return lines, drive
 
 
-def default(r):
-    s = r.choice(["s", "s", "acc", "value"])
-    shape = r.choice(["param", "param", "param", "local", "unbound", "global", "cell", "attr", "item", "class", "gen"])
+def default(r: random.Random, p: Parameters) -> tuple[list[str], list[str]]:
+    """(the lines of a function f that gives a target a default where it is None, the lines that drive it)."""
+    s = r.choice(p.default_targets)
+    shape = r.choice(p.default_shapes)
     D = r.choice(
         [
             "e('d', 1)",
@@ -513,7 +636,7 @@ def default(r):
         ]
     )
     tgt = {"attr": "h.v", "item": "box[0]"}.get(shape, s)
-    op = r.choice(["is", "is", "is", "is", "is", "is", "=="])
+    op = r.choice(p.default_operators)
     site = r.choice(
         [
             [f"    if {tgt} {op} None:", f"        {tgt} = {D}"],
@@ -540,12 +663,12 @@ def default(r):
         "gen": [],
     }.get(shape, [])
     head = f"def f({s}, a):" if shape in ("param", "cell", "gen") else "def f(v, a):"
-    post = [f"    out.append(show({tgt}))"] * (r.random() < 0.8) + ["    out.append('peek' + show(peek()))"] * (
-        shape == "cell"
-    )
+    post = [f"    out.append(show({tgt}))"] * (r.random() < p.default_shown) + [
+        "    out.append('peek' + show(peek()))"
+    ] * (shape == "cell")
     if shape == "gen":
         post.append("    yield 'g'")
-    if r.random() < 0.3:
+    if r.random() < p.default_again:
         post += [f"    if {tgt} is None:", f"        {tgt} = 'again'", f"    out.append(show({tgt}))"]
     lines = [
         "class H:",
@@ -591,28 +714,11 @@ def default(r):
     return lines, drive
 
 
-def return_(r):
+def return_(r: random.Random, p: Parameters) -> tuple[list[str], list[str]]:
+    """(the lines of functions that end, or do not end, in `return None`, the lines that drive them)."""
     lines, calls = [], []
-    for i in range(r.choice([1, 2, 3])):
-        kind = r.choice(
-            [
-                "plain",
-                "plain",
-                "plain",
-                "gen",
-                "method",
-                "nested",
-                "inner_if",
-                "middle",
-                "only",
-                "value",
-                "bare",
-                "try",
-                "comment",
-                "loop",
-                "async",
-            ]
-        )
+    for i in range(r.choice(p.return_functions)):
+        kind = r.choice(p.return_kinds)
         name, ind = f"f{i}", ""
         if kind == "method":
             lines.append(f"class K{i}:")
@@ -671,26 +777,28 @@ GUARDS = [
 ]
 
 
-def split(r):
+def split(r: random.Random, p: Parameters) -> tuple[list[str], list[str]]:
     """Chains of arbitrary tests whose arms leave or do not, alone or one after another."""
     lines = ["def f(a, b, s, u=3):", "    out = []"]
-    loop = r.random() < 0.3
+    loop = r.random() < p.split_loop
     ind = "    "
     if loop:
         lines.append("    for s in (a, b, s):")
         ind = "        "
     i = 0
-    for _ in range(r.choice([1, 1, 2])):
-        leave = r.random() < 0.85
-        for k in range(r.choice([2, 2, 3, 4, 5])):
-            lines.append(f"{ind}{'elif' if k else 'if'} {r.choice(GUARDS)}:" + ("  # arm" if r.random() < 0.1 else ""))
-            lines += _body(r, "s", ind + "    ", i, leave or r.random() < 0.7, loop, False)
+    for _ in range(r.choice(p.split_statements)):
+        leave = r.random() < p.split_leave
+        for k in range(r.choice(p.split_arms)):
+            guard = r.choice(GUARDS)
+            comment = "  # arm" if r.random() < p.arm_test_comment else ""
+            lines.append(f"{ind}{'elif' if k else 'if'} {guard}:" + comment)
+            lines += _body(r, p, "s", ind + "    ", i, leave or r.random() < p.split_arm_leaves, loop, False)
             i += 1
-        if r.random() < 0.4:
+        if r.random() < p.split_else:
             lines.append(f"{ind}else:")
-            lines += _body(r, "s", ind + "    ", i, r.random() < 0.5, loop, False)
+            lines += _body(r, p, "s", ind + "    ", i, r.random() < p.split_else_leaves, loop, False)
             i += 1
-        if r.random() < 0.3:
+        if r.random() < p.split_mid:
             lines.append(f"{ind}out.append('mid')")
     lines.append("    return out")
     vals = "(None, 0, 1, 2, 'a', 'b', T('p', True), T('q', False), Loud('l', [True, False, True]))"
@@ -713,12 +821,13 @@ FAMILIES = {
 }
 
 
-def program(family, seed):
+def program(family: str, seed: int, parameters: Parameters) -> str:
+    """The program of the rule `family` and the seed, under the distribution of parameters."""
     r = random.Random(f"{family}:{seed}")
-    lines, drive = FAMILIES[family](r)
-    values = r.sample(VALUES, 9)
+    lines, drive = FAMILIES[family](r, parameters)
+    values = r.sample(VALUES, parameters.values)
     text = PRELUDE + "\n\ndef VALUES():\n    return [" + ", ".join(values) + "]\n\n\n" + "\n".join(lines) + "\n\n\n"
     text += "\n".join(drive) + "\n"
-    if seed % 8 == 0:
+    if seed % parameters.uncaught_every == 0:
         text += "print(len(LOG))\nraise SystemExit(3) if LOG else KeyError('uncaught')\n"
     return text

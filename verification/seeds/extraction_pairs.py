@@ -1,15 +1,134 @@
-"""Seeded pairs for the validator (lib/mutants.py runs them beside its own): PAIRS = [(name, x, y, (function, lines,
-extracted), refused)], x a program and y the same after the Extract Function refactoring of `lines` of `function` as
-the function `extracted`, written by hand. Each unsound y prints other text than x and the validator must refuse it;
-its twin, without the hazard, prints the same and must be accepted."""
+"""Seeded pairs for the validator (lib/mutants.py decides them): PAIRS = [Pair], `before` a program and `after` the
+same after the Extract Function refactoring of `lines` of `function` as the function `extracted`, written by hand.
+Each unsound `after` prints other text than `before` and the validator must refuse it; its twin, without the hazard,
+prints the same and must be accepted, so the refusal is the hazard's. The first pairs are written out with the line
+numbers of their fragments: a delegation of a fragment that catches at its yield, a delegation under a handler and
+under a `finally` of its caller, an extraction under a function that reads its caller's frame, of a function that
+reads its own locals, of a fragment that passes a stacklevel, and in a program that enumerates its module's namespace
+(accepted under assumption A4). The others are put together from shared texts by the functions below, their fragment
+given by its first line."""
 
-PAIRS = []
+import dataclasses
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Pair:
+    name: str
+    before: str
+    after: str
+    function: str  # the qualified name of the function the fragment is extracted from
+    lines: tuple[int, int]  # the first and the last line of the fragment in `before`
+    extracted: str  # the name of the extracted function
+    refused: bool  # before and after print different text, and the validator must refuse the pair
+
+
+PAIRS = [
+    Pair(
+        "delegation of a fragment that catches at its yield",
+        'def gen(it, log):\n    for i in it:\n        try:\n            yield i\n        except GeneratorExit:\n            log.append("caught")\n        log.append(i)\n    return "done"\n\n\ndef main():\n    log = []\n    g = gen([1, 2], log)\n    out = []\n    try:\n        out.append(next(g))\n        g.close()\n        out += list(g)\n    except RuntimeError as e:\n        out.append(str(e))\n    print(out, log)\n\n\nmain()\n',
+        'def _gen_1(i, log):\n    try:\n        yield i\n    except GeneratorExit:\n        log.append("caught")\n    log.append(i)\n\n\ndef gen(it, log):\n    for i in it:\n        yield from _gen_1(i, log)\n    return "done"\n\n\ndef main():\n    log = []\n    g = gen([1, 2], log)\n    out = []\n    try:\n        out.append(next(g))\n        g.close()\n        out += list(g)\n    except RuntimeError as e:\n        out.append(str(e))\n    print(out, log)\n\n\nmain()\n',
+        "gen",
+        (3, 7),
+        "_gen_1",
+        True,
+    ),
+    Pair(
+        "delegation of a fragment that does not",
+        'def gen(it, log):\n    for i in it:\n        yield i\n        log.append(i)\n    return "done"\n\n\ndef main():\n    log = []\n    g = gen([1, 2], log)\n    out = []\n    try:\n        out.append(next(g))\n        g.close()\n        out += list(g)\n    except RuntimeError as e:\n        out.append(str(e))\n    print(out, log)\n\n\nmain()\n',
+        'def _gen_1(i, log):\n    yield i\n    log.append(i)\n\n\ndef gen(it, log):\n    for i in it:\n        yield from _gen_1(i, log)\n    return "done"\n\n\ndef main():\n    log = []\n    g = gen([1, 2], log)\n    out = []\n    try:\n        out.append(next(g))\n        g.close()\n        out += list(g)\n    except RuntimeError as e:\n        out.append(str(e))\n    print(out, log)\n\n\nmain()\n',
+        "gen",
+        (3, 4),
+        "_gen_1",
+        False,
+    ),
+    Pair(
+        "delegation under a handler of its caller",
+        'def gen(it, log):\n    try:\n        v = next(it)\n        yield v\n    except StopIteration:\n        log.append("empty")\n    return "done"\n\n\ndef main():\n    log = []\n    g = gen(iter([]), log)\n    out = []\n    try:\n        out.append(next(g))\n        g.close()\n        out += list(g)\n    except RuntimeError as e:\n        out.append(str(e))\n    print(out, log)\n\n\nmain()\n',
+        'def _gen_1(it):\n    v = next(it)\n    yield v\n\n\ndef gen(it, log):\n    try:\n        yield from _gen_1(it)\n    except StopIteration:\n        log.append("empty")\n    return "done"\n\n\ndef main():\n    log = []\n    g = gen(iter([]), log)\n    out = []\n    try:\n        out.append(next(g))\n        g.close()\n        out += list(g)\n    except RuntimeError as e:\n        out.append(str(e))\n    print(out, log)\n\n\nmain()\n',
+        "gen",
+        (3, 4),
+        "_gen_1",
+        True,
+    ),
+    Pair(
+        "delegation under a finally of its caller",
+        "import sys\n\n\ndef gen(it, log):\n    try:\n        v = next(it)\n        yield v\n    finally:\n        log.append(type(sys.exc_info()[1]).__name__)\n\n\ndef main():\n    log = []\n    g = gen(iter([]), log)\n    out = []\n    try:\n        out.append(next(g))\n        g.close()\n        out += list(g)\n    except RuntimeError as e:\n        out.append(str(e))\n    print(out, log)\n\n\nmain()\n",
+        "import sys\n\n\ndef _gen_1(it):\n    v = next(it)\n    yield v\n\n\ndef gen(it, log):\n    try:\n        yield from _gen_1(it)\n    finally:\n        log.append(type(sys.exc_info()[1]).__name__)\n\n\ndef main():\n    log = []\n    g = gen(iter([]), log)\n    out = []\n    try:\n        out.append(next(g))\n        g.close()\n        out += list(g)\n    except RuntimeError as e:\n        out.append(str(e))\n    print(out, log)\n\n\nmain()\n",
+        "gen",
+        (6, 7),
+        "_gen_1",
+        True,
+    ),
+    Pair(
+        "delegation under neither",
+        'def gen(it, log):\n    v = next(it)\n    yield v\n    log.append("after")\n    return "done"\n\n\ndef main():\n    log = []\n    g = gen(iter([]), log)\n    out = []\n    try:\n        out.append(next(g))\n        g.close()\n        out += list(g)\n    except RuntimeError as e:\n        out.append(str(e))\n    print(out, log)\n\n\nmain()\n',
+        'def _gen_1(it):\n    v = next(it)\n    yield v\n\n\ndef gen(it, log):\n    yield from _gen_1(it)\n    log.append("after")\n    return "done"\n\n\ndef main():\n    log = []\n    g = gen(iter([]), log)\n    out = []\n    try:\n        out.append(next(g))\n        g.close()\n        out += list(g)\n    except RuntimeError as e:\n        out.append(str(e))\n    print(out, log)\n\n\nmain()\n',
+        "gen",
+        (2, 3),
+        "_gen_1",
+        False,
+    ),
+    Pair(
+        "extraction under a function that reads its caller's frame",
+        "import sys\n\n\ndef who():\n    return sys._getframe(1).f_code.co_name\n\n\ndef unit(n):\n    out = []\n    for i in range(n):\n        if i % 2:\n            out.append(who())\n        else:\n            out.append(i)\n    return out\n\n\nprint(unit(3))\n",
+        "import sys\n\n\ndef who():\n    return sys._getframe(1).f_code.co_name\n\n\ndef _unit_1(i, out):\n    if i % 2:\n        out.append(who())\n    else:\n        out.append(i)\n\n\ndef unit(n):\n    out = []\n    for i in range(n):\n        _unit_1(i, out)\n    return out\n\n\nprint(unit(3))\n",
+        "unit",
+        (11, 14),
+        "_unit_1",
+        True,
+    ),
+    Pair(
+        "extraction in a program that counts its module's public names (assumption A4)",
+        'def unit(n):\n    out = []\n    for i in range(n):\n        if i % 2:\n            out.append(len([name for name in globals() if not name.startswith("_")]))\n        else:\n            out.append(i)\n    return out\n\n\nprint(unit(3))\n',
+        'def _unit_1(i, out):\n    if i % 2:\n        out.append(len([name for name in globals() if not name.startswith("_")]))\n    else:\n        out.append(i)\n\n\ndef unit(n):\n    out = []\n    for i in range(n):\n        _unit_1(i, out)\n    return out\n\n\nprint(unit(3))\n',
+        "unit",
+        (4, 7),
+        "_unit_1",
+        False,
+    ),
+    Pair(
+        "extraction of a function that reads its own locals",
+        "def unit(n):\n    out = []\n    for i in range(n):\n        if i % 2:\n            out.append(sorted(locals()))\n        else:\n            out.append(i)\n    return out\n\n\nprint(unit(3))\n",
+        "def _unit_1(i, out):\n    if i % 2:\n        out.append(sorted(locals()))\n    else:\n        out.append(i)\n\n\ndef unit(n):\n    out = []\n    for i in range(n):\n        _unit_1(i, out)\n    return out\n\n\nprint(unit(3))\n",
+        "unit",
+        (4, 7),
+        "_unit_1",
+        True,
+    ),
+    Pair(
+        "extraction beside a function that reads its own locals",
+        "def other():\n    v = 1\n    return sorted(locals())\n\n\ndef unit(n):\n    out = []\n    for i in range(n):\n        if i % 2:\n            out.append(other())\n        else:\n            out.append(i)\n    return out\n\n\nprint(unit(3))\n",
+        "def other():\n    v = 1\n    return sorted(locals())\n\n\ndef _unit_1(i, out):\n    if i % 2:\n        out.append(other())\n    else:\n        out.append(i)\n\n\ndef unit(n):\n    out = []\n    for i in range(n):\n        _unit_1(i, out)\n    return out\n\n\nprint(unit(3))\n",
+        "unit",
+        (9, 12),
+        "_unit_1",
+        False,
+    ),
+    Pair(
+        "extraction of a fragment that names its caller's frame (stacklevel)",
+        'import warnings\n\n\ndef unit(n):\n    out = []\n    for i in range(n):\n        if i % 2:\n            warnings.warn("odd", stacklevel=2)\n        else:\n            out.append(i)\n    return out\n\n\nwith warnings.catch_warnings(record=True) as seen:\n    warnings.simplefilter("always")\n    exec(compile("unit(3)", "other.py", "exec"))\nprint([w.filename.rsplit("/", 1)[-1] for w in seen])\n',
+        'import warnings\n\n\ndef _unit_1(i, out):\n    if i % 2:\n        warnings.warn("odd", stacklevel=2)\n    else:\n        out.append(i)\n\n\ndef unit(n):\n    out = []\n    for i in range(n):\n        _unit_1(i, out)\n    return out\n\n\nwith warnings.catch_warnings(record=True) as seen:\n    warnings.simplefilter("always")\n    exec(compile("unit(3)", "other.py", "exec"))\nprint([w.filename.rsplit("/", 1)[-1] for w in seen])\n',
+        "unit",
+        (7, 10),
+        "_unit_1",
+        True,
+    ),
+    Pair(
+        "extraction of a fragment that calls a function naming its own caller's frame",
+        'import warnings\n\n\ndef note():\n    warnings.warn("odd", stacklevel=2)\n\n\ndef unit(n):\n    out = []\n    for i in range(n):\n        if i % 2:\n            note()\n        else:\n            out.append(i)\n    return out\n\n\nwith warnings.catch_warnings(record=True) as seen:\n    warnings.simplefilter("always")\n    exec(compile("unit(3)", "other.py", "exec"))\nprint([w.filename.rsplit("/", 1)[-1] for w in seen])\n',
+        'import warnings\n\n\ndef note():\n    warnings.warn("odd", stacklevel=2)\n\n\ndef _unit_1(i, out):\n    if i % 2:\n        note()\n    else:\n        out.append(i)\n\n\ndef unit(n):\n    out = []\n    for i in range(n):\n        _unit_1(i, out)\n    return out\n\n\nwith warnings.catch_warnings(record=True) as seen:\n    warnings.simplefilter("always")\n    exec(compile("unit(3)", "other.py", "exec"))\nprint([w.filename.rsplit("/", 1)[-1] for w in seen])\n',
+        "unit",
+        (11, 14),
+        "_unit_1",
+        False,
+    ),
+]
 
 
 def pair(name: str, x: str, y: str, function: str, first: str, n: int, extracted: str, refused: bool) -> None:
     """Adds the pair; the fragment is the n lines of x from the line `first`."""
     k = x.split("\n").index(first) + 1
-    PAIRS.append((name, x, y, (function, (k, k + n - 1), extracted), refused))
+    PAIRS.append(Pair(name, x, y, function, (k, k + n - 1), extracted, refused))
 
 
 # ---------- a delegation where the generator is, or may be made, a coroutine (CO_ITERABLE_COROUTINE) ----------

@@ -64,7 +64,10 @@ def spec(row: dict) -> TestSpec:
 def rows() -> dict[str, dict]:
     """Per transition: its dataset row, the eval script of the visible suite (spec) and its FAIL_TO_PASS and
     PASS_TO_PASS tests as lists (the dataset holds either lists or their JSON text)."""
-    listed = lambda x: json.loads(x) if isinstance(x, str) else list(x)
+
+    def listed(tests: str | list[str]) -> list[str]:
+        return json.loads(tests) if isinstance(tests, str) else list(tests)
+
     return {
         iid: {
             "row": row,
@@ -86,7 +89,11 @@ def graded(iid: str, log: str) -> dict[str, list[str]]:
     if not ok:
         return {}
     parse = MAP_REPO_TO_PARSER[row["repo"]]
-    ids = lambda line: parse(line) if len(inspect.signature(parse).parameters) <= 1 else parse(line, None)
+    one_argument = len(inspect.signature(parse).parameters) <= 1
+
+    def ids(line: str) -> dict[str, str]:
+        return parse(line) if one_argument else parse(line, None)
+
     with open(log) as f:
         messages = {k: m[1] for line in f.read().splitlines() if (m := MESSAGE.match(line)) for k in ids(line)}
     return {k: ["passed" if test_passed(k, sm) else s.lower(), messages.get(k, "")] for k, s in sm.items()}

@@ -24,7 +24,6 @@ eval = [
     "docker>=7.1.0",
     "jinja2>=3.1.6",
     "numpy>=2.3.2",
-    "scipy>=1.15.0",
 ]
 
 [project.scripts]

@@ -1,8 +1,10 @@
-"""The evaluation's configuration (configs/reval.yaml), the split of SlopCodeBench's problems, and the helpers for
-record files: files made once and then reused (once, cached) and append-only JSONL logs (append, last)."""
+"""The evaluation's configuration (configs/reval.yaml), the splits of SlopCodeBench's problems (split), host-wide
+locks (lock), and the helpers for record files: files made once and then reused (once, cached) and append-only JSONL
+logs (append, last)."""
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import fcntl
 import functools
@@ -11,7 +13,7 @@ import json
 import os
 import shutil
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import yaml
@@ -53,8 +55,8 @@ def api_key() -> str:
 def registry() -> Path:
     """A litellm model registry (the JSON litellm.register_model reads, under cfg cache) for the litellm clients of
     the model (mini-swe-agent's model, monitor_cleanup's monitor). It lists the model as f"openai/{model}" and by its
-    bare name, with function calling and reasoning, at zero price: the cost limits of the harnesses then never bind,
-    and the evaluation prices the tokens itself (cfg endpoint.price, reval.evaluate)."""
+    bare name, with function calling and reasoning, at zero price: the cost limits of the harnesses then never bind
+    (the evaluation reports tokens, not cost)."""
     model = cfg()["endpoint"]["model"]
     entry = {
         "litellm_provider": "openai",
@@ -70,32 +72,41 @@ def registry() -> Path:
     )
 
 
-def splits() -> dict[str, str]:
-    """Problem -> split (train, val or test), in the order of cfg split_file."""
-    rows = csv.DictReader((ROOT / cfg()["split_file"]).read_text().splitlines(), delimiter="\t")
-    return {r["problem"]: r["split"] for r in rows}
+def table(key: str) -> list[dict[str, str]]:
+    """The rows of the tab-separated file of the checkout that cfg names at key."""
+    return list(csv.DictReader((ROOT / cfg()[key]).read_text().splitlines(), delimiter="\t"))
 
 
-def test_sets() -> dict[str, list[str]]:
-    """The two halves of the test split, each in the order of cfg split_file: "primary", the problems whose hidden
-    test results were never seen during development, and "sensitivity", those listed in cfg inspected_file."""
-    rows = csv.DictReader((ROOT / cfg()["inspected_file"]).read_text().splitlines(), delimiter="\t")
-    seen, test = {r["problem"] for r in rows}, [p for p, s in splits().items() if s == "test"]
-    return {"primary": [p for p in test if p not in seen], "sensitivity": [p for p in test if p in seen]}
+def split(name: str, inspected: bool) -> list[str]:
+    """The problems of split `name` in the order of cfg split_file; with inspected False, without the problems of cfg
+    inspected_file (those whose hidden test results were seen during development)."""
+    seen = set() if inspected else {r["problem"] for r in table("inspected_file")}
+    return [r["problem"] for r in table("split_file") if r["split"] == name and r["problem"] not in seen]
+
+
+@contextlib.contextmanager
+def lock(name: str) -> Iterator[None]:
+    """Holds the host-wide lock `name` across threads and processes (flock on the file of that name under
+    cache/locks)."""
+    locks = path("cache") / "locks"
+    locks.mkdir(parents=True, exist_ok=True)
+    with open(locks / name, "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
 
 
 def once(f: Path, make: Callable[[Path], None]) -> Path:
     """f (a file or a directory), made by make(tmp) the first time it is asked for. tmp becomes f only when make
-    returns, so a crash never leaves a partial f. There is one maker per f across threads and processes (flock on a
-    lock file under cache/locks, because a maker may rebuild f's directory); concurrent callers wait, then reuse f."""
-    locks = path("cache") / "locks"
-    locks.mkdir(parents=True, exist_ok=True)
-    with open(locks / hashlib.sha1(os.path.abspath(f).encode()).hexdigest(), "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    returns, so a crash never leaves a partial f. There is one maker per f across threads and processes (lock, on a
+    file outside f's directory because a maker may rebuild that directory); concurrent callers wait, then reuse f."""
+    with lock(hashlib.sha1(os.path.abspath(f).encode()).hexdigest()):
         if not f.exists():
             f.parent.mkdir(parents=True, exist_ok=True)
             tmp = f.with_name(f".{f.name}.tmp")
-            shutil.rmtree(tmp) if tmp.is_dir() else tmp.unlink(missing_ok=True)
+            if tmp.is_dir():
+                shutil.rmtree(tmp)
+            else:
+                tmp.unlink(missing_ok=True)
             make(tmp)
             tmp.replace(f)
     return f

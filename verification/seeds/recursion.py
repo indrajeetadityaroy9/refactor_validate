@@ -2,7 +2,7 @@
 program whose method `walk` recurses through the expression that stands for SITE in BODY, reached in a different way
 per program: a stored bound method, a dispatch table, getattr, a callback given to sorted, map or functools.reduce, a
 property, an operator method, an iterator. An extraction that holds that expression adds a stack frame to every level
-of the recursion. run(tree) walks a tree."""
+of the recursion. run(tree) walks a tree. unbounded(program): the program whose recursion the stack alone bounds."""
 
 BODY = """
     def walk(self, node, depth):
@@ -23,7 +23,16 @@ BODY = """
 """
 
 
-def prog(init, site, extra="", head=""):
+BOUND = "depth > 3"  # the test of BODY that ends the recursion
+NO_BOUND = "depth > 1000000"  # the same test at a depth no stack reaches
+
+
+def unbounded(program: str) -> str:
+    """The program with the recursion of `walk` bounded by the stack alone."""
+    return program.replace(BOUND, NO_BOUND)
+
+
+def prog(init: list[str], site: str, extra: str = "", head: str = "") -> str:
     """The program whose constructor runs the lines of init and whose recursion goes through the expression site;
     extra: more methods of the class; head: the imports."""
     return (

@@ -1,10 +1,10 @@
 """The configurations on Commit0 (zhao2024commit0; github.com/commit-0/commit0 @ 1123db33), as the benchmark specifies
 it: the agent gets the official starter repository with its runnable unit tests, and its end state is graded by
-`commit0 evaluate` on a branch. The problems are the libraries of the lite split; there is one seed, SEED, under
-HARNESS. The code the outcome measures read is the main code of the library (Commit0.main: src_dir without the
-official suite).
+`commit0 evaluate` on a branch. The problems are the libraries of the lite split; there is one seed (cfg commit0.seed),
+under the harness of the evaluation. The code the outcome measures read is the main code of the library (Commit0.main:
+src_dir without the official suite).
 
-Host layout. C0 (cfg ext, commit0/) is the working directory of every commit0 command. C0/venv is the locked
+Host layout. C0 (home(): cfg ext, commit0/) is the working directory of every commit0 command. C0/venv is the locked
 environment of the pinned commit (src/reval/remote/setup.sh); it runs the commit0 CLI and commit0_inner.py (what this
 module reads from the official code: facts). This module runs under the driver's Python.
   C0/repo/ commit0 @ 1123db33   C0/repos/ the clones `commit0 setup lite` makes   C0/prepare.json what prepare changed
@@ -39,6 +39,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 from functools import cache
@@ -50,17 +51,13 @@ from reval.benchmarks import library
 from reval.benchmarks.library import out, sh
 from reval.config import cached, path
 from reval.harness.base import Sandbox
-from reval.workspace import EXCLUDE
+from reval.workspace import exclude
 
-C0 = path("ext") / "commit0"
-INNER = Path(__file__).with_name("commit0_inner.py").read_text()  # run by the Python of C0/venv
 WORKDIR = "/testbed"  # the image's repository, the agent's workspace
 PYTHON = "/testbed/.venv/bin/python"  # the interpreter of the library's venv, under which its code and tests run
 PATH_IN = "/testbed/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"  # PATH: the venv first
 PATH_LAYER = 'ENV PATH="/root/.local/bin:$PATH"'  # the one layer prepare adds to commit0.base:latest
 DATASET_REVISION = "944c325cf7899ee75dcf3ec3c42a631a253c7737"  # the revision of the dataset the study used
-HARNESS, SEED = "mini", 1  # the harness and the seed label of the run
-TIMEOUT = 1800  # the default --timeout of `commit0 evaluate`: the bound of one run of the suite
 OK = ("passed", "xfail")  # the outcomes the official grading counts as passed
 
 # Commit0's task prompt, verbatim (module docstring)
@@ -77,15 +74,27 @@ PROMPT = (
 # ---------- the dataset (official) ----------
 
 
+def home() -> Path:
+    """The directory of Commit0 on the host (module docstring), the working directory of every commit0 command."""
+    return path("ext") / "commit0"
+
+
 def official(*args: object) -> object:
-    """The answer of INNER under Commit0's own environment."""
-    return json.loads(out(C0 / "venv/bin/python", "-c", INNER, *args, cwd=C0))
+    """The answer of commit0_inner.py under Commit0's own environment."""
+    return library.inner(home() / "venv/bin/python", Path(__file__).with_name("commit0_inner.py"), home(), *args)
+
+
+@cache
+def timeout() -> int:
+    """The seconds that bound one run of the suite: the default --timeout of `commit0 evaluate`, read from Commit0's
+    command line (commit0_inner.timeout)."""
+    return official("timeout")
 
 
 @cache
 def setup() -> dict:
     """C0/.commit0.yaml, written by `commit0 setup lite`: the dataset, its split and the base_dir of the clones."""
-    return yaml.safe_load((C0 / ".commit0.yaml").read_text())
+    return yaml.safe_load((home() / ".commit0.yaml").read_text())
 
 
 @cache
@@ -93,7 +102,7 @@ def facts() -> dict[str, dict]:
     """Per library of the lite split, what the official code says of it at DATASET_REVISION (commit0_inner.facts),
     read once."""
     return cached(
-        C0 / f"facts.{DATASET_REVISION}.json",
+        home() / f"facts.{DATASET_REVISION}.json",
         lambda: official("facts", setup()["dataset_name"], setup()["dataset_split"], DATASET_REVISION),
     )
 
@@ -125,7 +134,9 @@ def lite() -> list[str]:
 def tracked(lib: str) -> tuple[str, ...]:
     """The files tracked at the base commit of the library, relative to the root of the repository."""
     return tuple(
-        out("git", "-C", C0 / "repos" / lib, "ls-tree", "-r", "--name-only", example(lib)["base_commit"]).splitlines()
+        out(
+            "git", "-C", home() / "repos" / lib, "ls-tree", "-r", "--name-only", example(lib)["base_commit"]
+        ).splitlines()
     )
 
 
@@ -161,11 +172,11 @@ def prepare() -> None:
     still leaves without an image gets the image its authors published (Spec.repo_image_tag, the image Commit0's
     Modal backend runs), tagged as the local backend names it; a pull that fails raises. Commit0 itself is
     unchanged."""
-    commit0 = C0 / "venv/bin/commit0"
-    sh(commit0, "setup", "lite", "--base-dir", "repos", cwd=C0)
-    sh(commit0, "build", cwd=C0)
+    commit0 = home() / "venv/bin/commit0"
+    sh(commit0, "setup", "lite", "--base-dir", "repos", cwd=home())
+    sh(commit0, "build", cwd=home())
     sh("docker", "build", "-q", "-t", "commit0.base:latest", "-", input=f"FROM commit0.base:latest\n{PATH_LAYER}\n")
-    sh(commit0, "build", cwd=C0)
+    sh(commit0, "build", cwd=home())
     for f in facts().values():
         if subprocess.run(["docker", "image", "inspect", f["image"]], capture_output=True).returncode:
             sh("docker", "pull", "-q", f["published"])
@@ -175,7 +186,7 @@ def prepare() -> None:
         for lib, f in facts().items()
         if f["published"] in out("docker", "image", "inspect", "-f", '{{join .RepoTags " "}}', f["image"]).split()
     }
-    (C0 / "prepare.json").write_text(json.dumps({"base_layer": PATH_LAYER, "published": published}, indent=1))
+    (home() / "prepare.json").write_text(json.dumps({"base_layer": PATH_LAYER, "published": published}, indent=1))
 
 
 # ---------- one agent session ----------
@@ -194,17 +205,17 @@ def workspace(lib: str, ws: Path) -> None:
 
 @cache
 def ignored_tracked(lib: str) -> frozenset[str]:
-    """The tracked files that a snapshot never holds: those the ignore rules of the repository or workspace.EXCLUDE
+    """The tracked files that a snapshot never holds: those the ignore rules of the repository or workspace.exclude()
     match."""
     return frozenset(
         out(
             "git",
             "-C",
-            C0 / "repos" / lib,
+            home() / "repos" / lib,
             "ls-files",
             "-ci",
             "--exclude-standard",
-            *(f"--exclude={g}" for g in EXCLUDE),
+            *(f"--exclude={g}" for g in exclude()),
         ).splitlines()
     )
 
@@ -259,9 +270,9 @@ def grade(lib: str, tree: Path | None, tag: str) -> dict:
     tests) and no binary change (commit0's patch is made without --binary, so `git apply` would reject the whole
     patch). The fixed container and the log directory of the evaluation are cleared first; an evaluation that leaves
     no test_output.txt raises."""
-    repo = C0 / "repos" / lib
+    repo = home() / "repos" / lib
     branch = "reference" if tree is None else f"reval-{tag}"
-    logs = C0 / facts()[lib]["logs"] / branch / facts()[lib]["log_name"]
+    logs = home() / facts()[lib]["logs"] / branch / facts()[lib]["log_name"]
     pinned()
     with library.official(lib), tempfile.TemporaryDirectory() as td:  # the container name is fixed per library
         subprocess.run(["docker", "rm", "-f", facts()[lib]["container"]], capture_output=True)
@@ -275,20 +286,28 @@ def grade(lib: str, tree: Path | None, tag: str) -> dict:
         conf.write_text(json.dumps(setup() | {"repo_split": lib}))  # JSON is YAML
         args = ["--reference"] if tree is None else ["--branch", branch]
         r = subprocess.run(
-            [str(C0 / "venv/bin/commit0"), "evaluate", *args, "--backend", "local", "--commit0-config-file", str(conf)],
+            [
+                str(home() / "venv/bin/commit0"),
+                "evaluate",
+                *args,
+                "--backend",
+                "local",
+                "--commit0-config-file",
+                str(conf),
+            ],
             capture_output=True,
             text=True,
-            cwd=C0,
+            cwd=home(),
         )  # commit0 writes logs/ relative to the working directory
-        row = re.search(rf"^{re.escape(lib)},([\d.e+-]+),(\d+)/(\d+)$", r.stdout, re.M)
-        rate = re.search(r"^average pass rate: ([\d.e+-]+)$", r.stdout, re.M)
+        row = re.search(rf"^{re.escape(lib)},[\d.e+-]+,(?P<passed>\d+)/(?P<total>\d+)$", r.stdout, re.M)
+        rate = re.search(r"^average pass rate: (?P<rate>[\d.e+-]+)$", r.stdout, re.M)
         if r.returncode or not row or not rate or not (logs / "test_output.txt").exists():
             raise RuntimeError(f"commit0 evaluate {lib} {tag}: exit {r.returncode}\n{r.stdout}\n{r.stderr}")
         report, incomplete = session_files(logs)
     return {
-        "passed": int(row[2]),
-        "total": int(row[3]),
-        "pass_fraction": float(rate[1]),
+        "passed": int(row["passed"]),
+        "total": int(row["total"]),
+        "pass_fraction": float(rate["rate"]),
         "tests": results(report, facts()[lib]["test_ids"]) if report is not None else None,
         "incomplete": incomplete,
         "dropped": binary,
@@ -316,7 +335,7 @@ def commit_of(lib: str, tree: Path, tag: str) -> tuple[str, list[str], list[str]
     """The commit that carries tree over the base commit of the library as grade describes (suite reset, binary
     changes left out), with the binary paths left out and the test paths reset. It is made through a private index,
     so calls may overlap."""
-    base, repo = example(lib)["base_commit"], C0 / "repos" / lib
+    base, repo = example(lib)["base_commit"], home() / "repos" / lib
     with tempfile.TemporaryDirectory() as td:
         env = {**os.environ, "GIT_INDEX_FILE": f"{td}/index"}
         g = ["git", "-c", "safe.directory=*", "-C", str(repo)]
@@ -376,19 +395,19 @@ def failure(t: dict) -> str:
 
 def suite(lib: str, tree: Path) -> dict[str, list[str]]:
     """Runs the workspace's own tests on a tree, apart from the official scoring: the official eval script over the
-    whole suite, in the image of the library under TIMEOUT, on the patch that `commit0 evaluate` would apply for the
+    whole suite, in the image of the library under timeout(), on the patch that `commit0 evaluate` would apply for the
     tree (of the commit commit_of makes, by commit0's own generate_patch_between_commits, written as run_pytest_ids
     writes it). Returns per official test id its status and message (results); {} when the run left no report (no
     evidence)."""
     f = facts()[lib]
     commit, _, _ = commit_of(lib, tree, "audit")
-    patch = official("patch", C0 / "repos" / lib, example(lib)["base_commit"], commit)
+    patch = official("patch", home() / "repos" / lib, example(lib)["base_commit"], commit)
     with tempfile.TemporaryDirectory() as td:
         d = Path(td)
         (d / "eval.sh").write_text(f["eval_script"].format(test_ids=example(lib)["test"]["test_dir"], coverage=""))
         (d / "patch.diff").write_text(patch, encoding="utf-8", errors="ignore")
         (d / "out").mkdir()
-        (d / "out").chmod(0o777)
+        (d / "out").chmod(stat.S_IRWXU | stat.S_IRWXG | stat.S_IRWXO)  # the user of the container writes the report
         subprocess.run(
             [
                 "docker",
@@ -404,7 +423,7 @@ def suite(lib: str, tree: Path) -> dict[str, list[str]]:
                 "/bin/bash",
                 f["image"],
                 "-c",
-                f"timeout {TIMEOUT} /bin/bash /eval.sh; cp {f['repo_directory']}/report.json /reval_out/",
+                f"timeout {timeout()} /bin/bash /eval.sh; cp {f['repo_directory']}/report.json /reval_out/",
             ],
             capture_output=True,
         )
@@ -427,15 +446,15 @@ class Commit0(library.Library):
         """The image of the library as root on NET, with the venv first on PATH, and with uv's cache and the other
         copies of the library in the image (masked) under empty directories of box (docker creates them)."""
         return Sandbox(
-            image(lib),
-            box / "ws",
-            WORKDIR,
-            None,
-            library.NET,
-            {"VIRTUAL_ENV": f"{WORKDIR}/.venv", "PATH": PATH_IN},
-            {str(box / str(i)): m for i, m in enumerate(masked(lib))},
-            {str(box / "cache"): "/root/.cache"},
-            (),
+            image=image(lib),
+            workspace=box / "ws",
+            workdir=WORKDIR,
+            user=None,
+            network=library.NET,
+            env={"VIRTUAL_ENV": f"{WORKDIR}/.venv", "PATH": PATH_IN},
+            mounts={str(box / str(i)): m for i, m in enumerate(masked(lib))},
+            writable={str(box / "cache"): "/root/.cache"},
+            setup=(),
         )
 
     def fill(self, lib: str, ws: Path) -> None:
@@ -449,7 +468,10 @@ class Commit0(library.Library):
     def main(self, lib: str, path: str) -> bool:
         """Whether path is main code of the library: under src_dir and not under a path of the official suite
         (voluptuous keeps its tests inside src_dir; grading resets them, commit_of)."""
-        within = lambda d: path == d or path.startswith(d + "/")
+
+        def within(d: str) -> bool:
+            return path == d or path.startswith(d + "/")
+
         return within(src_dir(lib)) and not any(map(within, test_paths(lib)))
 
     def tests(self, lib: str, c: Path) -> dict[str, list[str]]:
@@ -481,4 +503,4 @@ class Commit0(library.Library):
 
 
 if __name__ == "__main__":
-    library.cli("reval.benchmarks.commit0", Commit0, lite, prepare, HARNESS, SEED)
+    library.cli("commit0", Commit0, lite, prepare)

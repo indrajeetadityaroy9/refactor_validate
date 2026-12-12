@@ -6,7 +6,7 @@
 #   bash src/reval/remote/host.sh sync               mirror src/ and data/splits/ to the host's checkout ROOT/code
 #   bash src/reval/remote/host.sh setup [stage...]   sync; setup.sh system; then the stages (default: infra prepare)
 #                                                    in tmux session setup, log ROOT/logs/setup.log
-#   bash src/reval/remote/host.sh run <run...>       sync; each run of run.sh (primary sensitivity dev commit0 sweevo
+#   bash src/reval/remote/host.sh run <run...>       sync; each run of run.sh (primary dev commit0 sweevo
 #                                                    report) in tmux session run_<run>, log ROOT/logs/run_<run>.log
 #   bash src/reval/remote/host.sh pull               copy the host's ROOT/{logs,out,runs} to ROOT/pull/<address>/ here,
 #                                                    without the sessions in progress and the kept stages of failed

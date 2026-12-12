@@ -22,7 +22,7 @@ from pathlib import Path
 
 from reval import baselines
 from reval.benchmarks.scb import loop, runs
-from reval.config import append, last, test_sets
+from reval.config import append, cfg, last
 from reval.core import analyser, pipeline
 
 
@@ -53,25 +53,25 @@ if __name__ == "__main__":
         description="Apply ReVal once to every recorded "
         "session of the baselines of a run; rows in <run dir>/paired.jsonl.",
     )
-    ap.add_argument("run", choices=loop.RUNS, help="the registered run")
+    ap.add_argument("run", choices=cfg()["scb"]["runs"], help="the registered run")
     ap.add_argument("--out", type=Path, required=True, help="the directory of the run")
     ap.add_argument("--workers", type=int, required=True, help="applications run at once")
     a = ap.parse_args()
-    problems, harness, (seed,), _, cap = loop.RUNS[a.run]
-    problems = test_sets()[problems] if isinstance(problems, str) else list(problems)
-    L = loop.Loop(a.out, harness, cap)
+    run = loop.registered(a.run)
+    L = loop.Loop(a.out, run.cap)
     done = last(a.out / "paired.jsonl", lambda r: (r["problem"], r["arm"], r["t"]))
     cells = [
         (p, baseline, t)
-        for p in problems
+        for p in run.problems
         for baseline in baselines.BASELINES
         for t in range(1, L.T(p) + 1)
         if (p, baseline, t) not in done
     ]
     writer = threading.Lock()  # paired.jsonl has one writer at a time
 
-    def one(k: tuple[str, str, int]) -> None:
-        row = apply(a.out, k[0], seed, k[1], k[2])
+    def one(cell: tuple[str, str, int]) -> None:
+        p, baseline, t = cell
+        row = apply(a.out, p, run.seed, baseline, t)
         with writer:
             append(a.out / "paired.jsonl", row)
 

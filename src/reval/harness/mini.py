@@ -1,4 +1,4 @@
-"""mini-swe-agent (cfg harnesses.mini) as a harness plugin. Its agent runs on the host, in a venv of its own (MINI), and
+"""mini-swe-agent (cfg harnesses.mini) as a harness plugin. Its agent runs on the host, in a venv of its own (venv()), and
 acts in the session's sandbox container through `docker exec` (mini_session.py: mini-swe-agent's shipped tool-calling
 configuration, the model at the endpoint of cfg endpoint, SlopCodeBench's limits for mini-swe-agent, the events posted
 to the observers through the relay). The session record is read from the saved trajectory (the model calls and tokens
@@ -19,35 +19,49 @@ from pathlib import Path
 from reval.config import SRC, api_key, cfg, path, registry
 from reval.harness import base, observe
 
-MINI = path("ext") / "mini"  # the venv of mini-swe-agent (prepare)
-PYTHON = MINI / "bin/python"
 SESSION = Path(__file__).with_name("mini_session.py")
 TRAJECTORY = "trajectory.json"  # the transcript of a session (the trajectory mini-swe-agent saves), in its out dir
 LOG = "mini.log"  # the output of the session process, in its out dir
 # in LOG: mini-swe-agent announcing the retry of a refused or failed model call
 RETRY = re.compile(r"^Retrying .* in ([0-9.]+) seconds", re.M)
 STOPPED = "LimitsExceeded"  # the exit status of a run that the step or cost limit ended
-# the environment of the session process: this package importable (mini_session.py imports reval.harness.relay);
-# mini-swe-agent's global configuration (a .env file it loads) kept inside its venv; no startup banner; litellm's model
-# metadata read from its installed package, never fetched
-ENV = {
-    "PYTHONPATH": str(SRC),
-    "MSWEA_GLOBAL_CONFIG_DIR": str(MINI / "config"),
-    "MSWEA_SILENT_STARTUP": "1",
-    "LITELLM_LOCAL_MODEL_COST_MAP": "True",
-}
+
+
+def venv() -> Path:
+    """The venv of mini-swe-agent (Mini.prepare)."""
+    return path("ext") / "mini"
+
+
+def python() -> Path:
+    return venv() / "bin/python"
+
+
+def environment() -> dict[str, str]:
+    """The environment of the session process, over the driver's: this package importable (mini_session.py imports
+    reval.harness.relay); mini-swe-agent's global configuration (a .env file it loads) kept inside its venv; no
+    startup banner; litellm's model metadata read from its installed package, never fetched."""
+    return {
+        "PYTHONPATH": str(SRC),
+        "MSWEA_GLOBAL_CONFIG_DIR": str(venv() / "config"),
+        "MSWEA_SILENT_STARTUP": "1",
+        "LITELLM_LOCAL_MODEL_COST_MAP": "True",
+    }
 
 
 class Mini:
     name = "mini"
-    version = cfg()["harnesses"]["mini"]["version"]
     agent_config = "miniswe"
+
+    @property
+    def version(self) -> str:
+        """The pinned release (cfg harnesses.mini.version)."""
+        return cfg()["harnesses"]["mini"]["version"]
 
     def prepare(self) -> None:
         """Makes a fresh venv on the driver's Python with mini-swe-agent at its pinned version, its dependencies as
         published by cfg exclude_newer."""
         uv = path("uv")
-        subprocess.run([uv, "venv", "-q", "--clear", "--python", sys.executable, MINI], check=True)
+        subprocess.run([uv, "venv", "-q", "--clear", "--python", sys.executable, venv()], check=True)
         subprocess.run(
             [
                 uv,
@@ -55,7 +69,7 @@ class Mini:
                 "install",
                 "-q",
                 "--python",
-                PYTHON,
+                python(),
                 f"mini-swe-agent=={self.version}",
                 "--exclude-newer",
                 cfg()["harnesses"]["mini"]["exclude_newer"],
@@ -85,16 +99,18 @@ class Mini:
             "cost_limit": limits["cost_limit"],
         }
         t0 = time.monotonic()
+        # The container is removed however the session ends: a session that fails is a fault of its cell
+        # (reval.benchmarks.scb.loop.cell), and its next attempt starts a fresh container.
         try:
             base.start(box, name)
             with (out / LOG).open("w") as log:
                 rc = subprocess.run(
-                    [PYTHON, SESSION],
+                    [python(), SESSION],
                     input=json.dumps(spec),
                     text=True,
                     stdout=log,
                     stderr=subprocess.STDOUT,
-                    env=os.environ | ENV | {"OPENAI_API_KEY": api_key()},
+                    env=os.environ | environment() | {"OPENAI_API_KEY": api_key()},
                 ).returncode
         finally:
             base.stop(name)

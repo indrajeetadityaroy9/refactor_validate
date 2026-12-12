@@ -30,17 +30,34 @@ text (refactor.Program.flagged_extractions, refactor.extract_for_flagged)."""
 from __future__ import annotations
 
 import functools
+from bisect import bisect_left
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from typing import NamedTuple
 
 from ast_grep_py import SgRoot
 
 from reval.core import analyser
 
-# a fragment: (index of a statement list of the function, i, j), its statements [i, j)
-FragmentKey = tuple[int, int, int]
 Span = tuple[int, int]  # first and last line
-ALL = tuple(range(len(analyser._RULES)))
+
+
+class FragmentKey(NamedTuple):
+    """A fragment of a function: the statements [start, stop) of its statement list number `block`."""
+
+    block: int
+    start: int
+    stop: int
+
+
+@dataclass(frozen=True, slots=True)
+class Finding:
+    """One match of one rule of the analyser's set: the rule's index in the set, the first and the last line."""
+
+    rule: int
+    first: int
+    last: int
 
 
 @functools.cache
@@ -52,34 +69,44 @@ def rule_flagged_lines(text: str) -> int:
 
 
 @functools.cache
-def findings(text: str, rules: tuple[int, ...] = ALL) -> tuple[tuple[int, int, int], ...]:
-    """(rule, first line, last line) of every match in text of the given rules of the analyser's set (by default all
-    of them), in the order of the rules."""
+def findings(text: str, rules: tuple[int, ...] | None = None) -> tuple[Finding, ...]:
+    """The findings in text of the given rules of the analyser's set (None: of all of them), in the order of the
+    rules."""
+    every = analyser.rules()
+    if rules is None:
+        rules = tuple(range(len(every)))
     root = SgRoot(text, "python").root()
-    return tuple(
-        (k, m.range().start.line + 1, m.range().end.line + 1) for k in rules for m in root.find_all(analyser._RULES[k])
-    )
+    return tuple(Finding(k, first, last) for k in rules for first, last in analyser.match_lines(root, every[k]))
 
 
 def fired(text: str) -> tuple[int, ...]:
     """The rules with a finding in text. A comparison against text only asks whether a rule of text has fewer findings
     in another text, so the other text needs to be analysed by these rules only."""
-    return tuple(sorted({k for k, _, _ in findings(text)}))
+    return tuple(sorted({f.rule for f in findings(text)}))
 
 
 def erases_nothing(before: str, after: str) -> bool:
     """Nothing erased: no rule has fewer findings in the text `after` than in the text `before`."""
-    return not Counter(k for k, _, _ in findings(before)) - Counter(k for k, _, _ in findings(after, fired(before)))
+    had = Counter(f.rule for f in findings(before))
+    has = Counter(f.rule for f in findings(after, fired(before)))
+    return not had - has
+
+
+def _touching(found: Iterable[Finding], span: Span) -> list[Finding]:
+    """The findings that share a line with the lines of span."""
+    first, last = span
+    return [f for f in found if f.first <= last and first <= f.last]
 
 
 def confines_finding(before: str, function: Span, fragment: Span, after: str, extracted: Span, rest: Span) -> bool:
     """Confined: some rule has a finding on the extracted function (lines `extracted` of the text `after`) and fewer
     findings on what remains of the original function (lines `rest` of `after`) than it had on that function (lines
     `function` of the text `before`) outside the fragment (findings not within lines `fragment`)."""
-    on = lambda found, span: [(k, a, z) for k, a, z in found if a <= span[1] and span[0] <= z]
-    had = Counter(k for k, a, z in on(findings(before), function) if not (fragment[0] <= a and z <= fragment[1]))
+    first, last = fragment
+    had = Counter(f.rule for f in _touching(findings(before), function) if not (first <= f.first and f.last <= last))
     now = findings(after, fired(before))
-    return bool((had - Counter(k for k, _, _ in on(now, rest))).keys() & {k for k, _, _ in on(now, extracted)})
+    fewer = had - Counter(f.rule for f in _touching(now, rest))
+    return bool(fewer.keys() & {f.rule for f in _touching(now, extracted)})
 
 
 def fragments(
@@ -87,7 +114,7 @@ def fragments(
     function: analyser.Function,
     first: int,
     last: int,
-    lists: list[list[tuple[int, int]]],
+    lists: list[list[Span]],
     accept: Callable[[FragmentKey], bool],
 ) -> list[FragmentKey]:
     """The candidate fragments of a function. Its own text is lines first..last of text; lists gives, per statement
@@ -105,30 +132,37 @@ def fragments(
     lines = text.split("\n")[first - 1 : last]
     col = len(lines[0]) - len(lines[0].lstrip())
     own = [s[col:] if not s[:col].strip() else s for s in lines]  # the def at column 0, as an extracted function is
-    base = analyser.ast_lines("\n".join(own)) & {i - first + 1 for i in function.lines}
-    rules = fired("\n".join(own)) if base else ()
+    own_text = "\n".join(own)
+    base = analyser.ast_lines(own_text) & {i - first + 1 for i in function.lines}
+    if not base:
+        return []
+    rules = fired(own_text)
 
-    def gain(spans: list[tuple[int, int]], i: int, j: int) -> int:
-        a, z = spans[i][0] - first, spans[j - 1][1] - first
-        if not (rest := base - set(range(a + 1, z + 2))):
+    def gain(spans: list[Span], i: int, j: int) -> int:
+        """The gain of the fragment that the statements [i, j) of spans are."""
+        a, z = spans[i][0] - first, spans[j - 1][1] - first  # the fragment is own[a : z + 1]
+        rest = base - set(range(a + 1, z + 2))
+        if not rest:
             return 0
         pad = own[a][: len(own[a]) - len(own[a].lstrip())]
         ablated = "\n".join([*own[:a], pad + "pass", *[""] * (z - a), *own[z + 1 :]])
-        if rest <= {i for _, p, q in findings(ablated, rules) for i in range(p, q + 1)}:
+        still = {line for f in findings(ablated, rules) for line in range(f.first, f.last + 1)}
+        if rest <= still:
             return 0
         return len(rest - analyser.ast_lines(ablated))
 
     out: list[FragmentKey] = []
-    for b, spans in enumerate(lists if base else []):
-        m, found = len(spans), []
+    for block, spans in enumerate(lists):
+        m = len(spans)
+        found: list[FragmentKey] = []
         for i in range(m):
             if not gain(spans, i, m):
                 continue
-            lo, hi = i + 1, m
-            while lo < hi:
-                mid = (lo + hi) // 2
-                lo, hi = (lo, mid) if gain(spans, i, mid) else (mid + 1, hi)
-            if (j := next((j for j in range(lo, m + 1) if accept((b, i, j))), None)) is not None:
-                found.append((b, i, j))
-        out += [r for r in found if not any(k is not r and r[1] <= k[1] and k[2] <= r[2] for k in found)]
+            shortest = i + 1 + bisect_left(range(i + 1, m), True, key=lambda j: gain(spans, i, j) > 0)
+            for j in range(shortest, m + 1):
+                key = FragmentKey(block, i, j)
+                if accept(key):
+                    found.append(key)
+                    break
+        out += [r for r in found if not any(k is not r and r.start <= k.start and k.stop <= r.stop for k in found)]
     return out

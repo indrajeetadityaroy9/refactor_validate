@@ -25,6 +25,7 @@ Choices where the paper is silent or ambiguous:
 from __future__ import annotations
 
 import ast
+import dataclasses
 import hashlib
 import os
 import subprocess
@@ -38,10 +39,11 @@ from reval.core.scope import is_test
 from reval.harness.observe import Event
 from reval.workspace import python_files
 
-LIMIT = 6  # the complexity limit of the feedback (chapados2026metrics, Section 2 and Appendix C)
+# The other paper's method, kept in this module beside its message: the complexity limit of the feedback
+# (chapados2026metrics, Section 2 and Appendix C), and below the two texts of arm C's message (Appendix A).
+LIMIT = 6
 LIZARD = "lizard==1.24.0"  # the measurement tool and the version chapados2026metrics cites
 LIZARD_BY = "2026-08-20"  # uv --exclude-newer: its dependencies as published by the end of its release day
-LIZARD_DIR = path("ext") / f"lizard-{sys.version_info[0]}.{sys.version_info[1]}"  # for the driver's Python
 
 EXPLANATION = (
     "Cyclomatic complexity estimates how many independent execution paths a function contains. Higher "
@@ -65,8 +67,50 @@ Do not create arbitrary one-line wrappers, scatter closely related logic across 
 Do not interrupt correct task completion for unnecessary refactoring. Correctness and passing the tests remain the first priority."""
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class Measured:
+    """One lizard function of a file: its name, the line of its `def`, its cyclomatic complexity, the sha1 of its
+    source text and the dotted names of its enclosing classes."""
+
+    name: str
+    line: int
+    ccn: int
+    source: str
+    classes: str
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Changed:
+    """A function a turn changed: a row of the measurement message. status is "new this turn" or "changed this
+    turn"."""
+
+    path: str
+    line: int
+    name: str
+    ccn: int
+    status: str
+
+
+@dataclasses.dataclass(slots=True)
+class Session:
+    """What the observer keeps per session: the workspace's path on the host, files (main file -> sha1 of its
+    content), cache (sha1 of a content -> its functions) and the number of turns so far."""
+
+    root: Path
+    files: dict[str, str] = dataclasses.field(default_factory=dict)
+    cache: dict[str, list[Measured]] = dataclasses.field(default_factory=dict)
+    turns: int = 0
+
+
+def lizard_dir() -> Path:
+    """Where lizard is installed for the driver's Python (`python -m reval.baselines.metrics_in_the_loop`)."""
+    return path("ext") / f"lizard-{sys.version_info.major}.{sys.version_info.minor}"
+
+
 def enclosing(text: str) -> dict[int, str]:
     """Line of each function's `def` -> the dotted names of its enclosing classes; {} if the file does not parse."""
+    # A file the agent left unparsable at some step is a state of a real session: lizard still measures it (it does
+    # not need a parse), and its functions are then reported without enclosing classes.
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError):
@@ -83,32 +127,31 @@ def enclosing(text: str) -> dict[int, str]:
     return out
 
 
-def functions(lizard: ModuleType, rel: str, text: str) -> list[list]:
-    """[name, line, ccn, source sha, enclosing classes] of every lizard function of a file (lines split on
-    "\\n" only, as lizard numbers them)."""
+def functions(lizard: ModuleType, rel: str, text: str) -> list[Measured]:
+    """Every lizard function of a file (lines split on "\\n" only, as lizard numbers them)."""
     lines, classes = text.split("\n"), enclosing(text)
     out = []
     for f in lizard.analyze_file.analyze_source_code(rel, text).function_list:
         src = "\n".join(lines[f.start_line - 1 : f.end_line])
         out.append(
-            [
-                f.name,
-                f.start_line,
-                f.cyclomatic_complexity,
-                hashlib.sha1(src.encode()).hexdigest(),
-                classes.get(f.start_line, ""),
-            ]
+            Measured(
+                name=f.name,
+                line=f.start_line,
+                ccn=f.cyclomatic_complexity,
+                source=hashlib.sha1(src.encode()).hexdigest(),
+                classes=classes.get(f.start_line, ""),
+            )
         )
     return out
 
 
-def message(k: int, changed: list[list]) -> str:
-    """The measurement message of turn k for the changed functions, each [path, line, name, ccn, status]."""
-    above = sorted((c for c in changed if c[3] > LIMIT), key=lambda c: (-c[3], c[0], c[1]))
+def message(k: int, changed: list[Changed]) -> str:
+    """The measurement message of turn k for the changed functions: the structure and texts of arm C's message
+    (chapados2026metrics, Appendix A)."""
+    above = sorted((c for c in changed if c.ccn > LIMIT), key=lambda c: (-c.ccn, c.path, c.line))
     rows = (
         "\n".join(
-            f"{p}:{line} {name}\ncyclomatic complexity {ccn} (limit {LIMIT}); {status}"
-            for p, line, name, ccn, status in above
+            f"{c.path}:{c.line} {c.name}\ncyclomatic complexity {c.ccn} (limit {LIMIT}); {c.status}" for c in above
         )
         or "none"
     )
@@ -119,37 +162,36 @@ def message(k: int, changed: list[list]) -> str:
 
 
 class MetricsInTheLoop:
-    """The observer of mitl_c, which measures the workspace's main files. It keeps per session: files (main file ->
-    sha1 of its content), cache (sha1 -> functions) and turns."""
+    """The observer of mitl_c, which measures the workspace's main files. It keeps one Session per session of the
+    harness, by (container, session id)."""
 
-    def __init__(self):
-        sys.path.insert(0, str(LIZARD_DIR))
+    def __init__(self) -> None:
+        sys.path.insert(0, str(lizard_dir()))
         import lizard
 
-        self.lizard, self.sessions = lizard, {}
+        self.lizard = lizard
+        self.sessions: dict[tuple[str, str], Session] = {}
 
-    def snapshot(self, root: Path, state: dict) -> list[list]:
-        """Updates state["files"] to the workspace and returns the functions changed since the last call, each
-        [path, line, name, ccn, status]."""
-        files, cache, changed, now = state["files"], state["cache"], [], {}
-        for p in python_files(str(root)):
-            rel = os.path.relpath(p, root)
+    def snapshot(self, state: Session) -> list[Changed]:
+        """Updates state.files to the workspace and returns the functions changed since the last call."""
+        changed, now = [], {}
+        for p in python_files(str(state.root)):
+            rel = os.path.relpath(p, state.root)
             if is_test(rel):
                 continue
             data = Path(p).read_bytes()
             sha = now[rel] = hashlib.sha1(data).hexdigest()
-            if files.get(rel) == sha:
+            if state.files.get(rel) == sha:
                 continue
-            if sha not in cache:
-                cache[sha] = functions(self.lizard, rel, data.decode("utf-8", "replace"))
-            prev = cache[files[rel]] if rel in files else []
-            prev_src, prev_names = {f[3] for f in prev}, {(f[4], f[0]) for f in prev}
-            changed += [
-                [rel, line, name, ccn, "changed this turn" if (cls, name) in prev_names else "new this turn"]
-                for name, line, ccn, src, cls in cache[sha]
-                if src not in prev_src
-            ]
-        state["files"] = now
+            if sha not in state.cache:
+                state.cache[sha] = functions(self.lizard, rel, data.decode("utf-8", "replace"))
+            prev = state.cache[state.files[rel]] if rel in state.files else []
+            prev_sources, prev_names = {f.source for f in prev}, {(f.classes, f.name) for f in prev}
+            for f in state.cache[sha]:
+                if f.source not in prev_sources:
+                    status = "changed this turn" if (f.classes, f.name) in prev_names else "new this turn"
+                    changed.append(Changed(rel, f.line, f.name, f.ccn, status))
+        state.files = now
         return changed
 
     def __call__(self, event: Event, log: Callable[[dict], None]) -> str | None:
@@ -158,16 +200,16 @@ class MetricsInTheLoop:
             del self.sessions[key]
             return None
         if event.kind == "start":
-            self.sessions[key] = state = {"root": event.root, "files": {}, "cache": {}, "turns": 0}
-            self.snapshot(event.root, state)
+            self.sessions[key] = Session(event.root)
+            self.snapshot(self.sessions[key])
             return None
         state = self.sessions[key]
-        state["turns"] += 1
-        changed = self.snapshot(state["root"], state)
-        return message(state["turns"], changed) if changed else None
+        state.turns += 1
+        changed = self.snapshot(state)
+        return message(state.turns, changed) if changed else None
 
 
-if __name__ == "__main__":  # installs lizard for this Python at LIZARD_DIR
+if __name__ == "__main__":  # installs lizard for this Python at lizard_dir()
     subprocess.run(
         [
             path("uv"),
@@ -175,7 +217,7 @@ if __name__ == "__main__":  # installs lizard for this Python at LIZARD_DIR
             "install",
             "--quiet",
             "--target",
-            LIZARD_DIR,
+            lizard_dir(),
             "--python",
             sys.executable,
             "--exclude-newer",

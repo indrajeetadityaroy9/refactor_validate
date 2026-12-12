@@ -1,88 +1,116 @@
 """Shared by the checks: the passes and the fixed point of the complexity extraction stage, computed here from
-refactor.extract_for_complexity alone (independently of refactor.fixpoint), and the comparisons of a program before
-and after its extractions. The target Python version is the interpreter's own (sys.version_info): the one that runs
-the checks' programs."""
+refactor.extract_for_complexity alone (independently of refactor.fixpoint), the comparisons of a program before and
+after its extractions."""
 
 import ast
+import dataclasses
+import hashlib
+import json
 import re
 import sys
 
-from reval.core import refactor
+from reval.core import analyser, refactor
+from reval.core.refactor import Transformation
+
+Files = dict[str, str]  # a program: path -> text
+PYTHON = sys.version_info[:2]  # the target Python version: that of the interpreter that runs the checks' programs
+NONE: frozenset[tuple[str, str]] = frozenset()  # no function excluded from refactoring
+THRESHOLD = analyser.THRESHOLD  # the analyser's own threshold: the one the programs of the benchmark are refactored at
+DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
 
-def stage_passes(files):
-    """One call of refactor.extract_for_complexity(files) split into its passes: (after, transformations, [(base,
-    kept, out)]). base is the text a pass selected its extractions on (recorded from the stage's own selection call),
-    kept its transformations in the order they were validated, out = refactor.emit(base, kept). The callers check that
-    each pass's out is the next pass's base."""
-    bases, select = [], refactor._complexity_extractions
+@dataclasses.dataclass(frozen=True, slots=True)
+class Pass:
+    """One pass of the complexity extraction stage that kept a transformation."""
 
-    def recording(f, want, frozen, context):
-        r = select(f, want, frozen, context)
+    base: Files  # the text the pass selected its extractions on
+    kept: list[Transformation]  # its transformations, in the order they were validated
+    out: Files  # refactor.emit(base, kept): the callers check that it is the next pass's base
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class StageCall:
+    """One call of refactor.extract_for_complexity."""
+
+    before: Files
+    after: Files
+    kept: list[Transformation]
+    passes: list[Pass]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Fixpoint:
+    """The stage repeated while (excess complexity, size) falls."""
+
+    after: Files
+    passes: list[Pass]  # those of the calls that lowered it
+    calls: list[StageCall]  # every call made: the last one did not lower it
+
+
+def stage_call(files: Files, threshold: int) -> StageCall:
+    """One call of refactor.extract_for_complexity(files) under threshold, split into its passes. The base of a pass is recorded from
+    the stage's own selection call."""
+    bases: list[tuple[Files, set[Transformation]]] = []
+    select = refactor._complexity_extractions
+
+    def recording(
+        f: Files, want: set | None, frozen: frozenset[tuple[str, str]], context: Files, threshold: int
+    ) -> tuple[Files, list[Transformation]]:
+        r = select(f, want, frozen, context, threshold)
         if want is None:
             bases.append((f, set(r[1])))
         return r
 
     refactor._complexity_extractions = recording
-    try:
-        after, kept = refactor.extract_for_complexity(files, {}, frozenset(), sys.version_info[:2])
-    finally:
-        refactor._complexity_extractions = select
-    out, i = [], 0
+    after, kept = refactor.extract_for_complexity(files, {}, NONE, PYTHON, threshold)
+    refactor._complexity_extractions = select
+    passes, i = [], 0
     for base, selected in bases:
         k = i
         while k < len(kept) and kept[k] in selected:
             k += 1
         if k > i:
-            out.append((base, kept[i:k], refactor.emit(base, kept[i:k], frozenset(), {})))
+            passes.append(Pass(base, kept[i:k], refactor.emit(base, kept[i:k], NONE, {}, threshold)))
         i = k
-    return after, kept, out
+    return StageCall(files, after, kept, passes)
 
 
-def stage_calls(files):
-    """(after, passes, calls): the fixed point of the complexity extraction stage on files (the stage repeated while
-    (excess complexity, size) falls), its passes (base, kept, out), and every call of the stage made (input, output,
-    transformations). The stage is idempotent on files iff calls[1] is (calls[0]'s output, the same text, no
-    transformation)."""
-    cost, passes, calls = refactor.excess_and_size(files), [], []
+def stage_fixpoint(files: Files, threshold: int) -> Fixpoint:
+    """The fixed point of the complexity extraction stage on files under threshold. The stage is idempotent on files iff calls[1] is
+    (calls[0]'s output, the same text, no transformation)."""
+    cost, passes, calls = refactor.excess_and_size(files, threshold), [], []
     while True:
-        after, kept, ps = stage_passes(files)
-        calls.append((files, after, kept))
-        if (lower := refactor.excess_and_size(after)) >= cost:
-            return files, passes, calls
-        passes += ps
-        files, cost = after, lower
+        call = stage_call(files, threshold)
+        calls.append(call)
+        lower = refactor.excess_and_size(call.after, threshold)
+        if lower >= cost:
+            return Fixpoint(files, passes, calls)
+        passes += call.passes
+        files, cost = call.after, lower
 
 
-def stage_fixpoint(files):
-    """(after, passes): the fixed point of the complexity extraction stage on files and its passes (base, kept, out)."""
-    after, passes, _ = stage_calls(files)
-    return after, passes
-
-
-def definitions(text):
+def definitions(text: str) -> dict[str, str]:
     """qualified name -> AST dump, for every def and class at any depth of one file."""
-    tree, out = ast.parse(text), {}
+    out: dict[str, str] = {}
 
-    def walk(n, scope):
+    def walk(n: ast.AST, scope: list[str]) -> None:
         for c in ast.iter_child_nodes(n):
-            if isinstance(c, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
-                q = ".".join([*scope, c.name])
-                out[q] = ast.dump(c, include_attributes=False)
+            if isinstance(c, DEFS):
+                out[".".join([*scope, c.name])] = ast.dump(c, include_attributes=False)
                 walk(c, [*scope, c.name])
             else:
                 walk(c, scope)
 
-    walk(tree, [])
+    walk(ast.parse(text), [])
     return out
 
 
-def skeleton(text, extracted=frozenset(), original=None):
+def skeleton(text: str, extracted: frozenset[str], original: str | None) -> list:
     """A file's statements other than function bodies: the top level and the class bodies in order, each def as its
     name, every other statement as its AST dump. The functions named in `extracted` are left out and, when `original`
     (the text the extractions started from) is given, so are their sentinel statements (sentinels)."""
 
-    def walk(body, scope):
+    def walk(body: list[ast.stmt], scope: list[str]) -> list:
         out = []
         for s in body:
             if not scope and s in made:
@@ -92,14 +120,8 @@ def skeleton(text, extracted=frozenset(), original=None):
                 if q not in extracted:
                     out.append(("def", q))
             elif isinstance(s, ast.ClassDef):
-                out.append(
-                    (
-                        "class",
-                        q,
-                        walk(s.body, [*scope, s.name]),
-                        [ast.dump(x) for x in s.bases + s.keywords + s.decorator_list],
-                    )
-                )
+                heads = [ast.dump(x) for x in s.bases + s.keywords + s.decorator_list]
+                out.append(("class", q, walk(s.body, [*scope, s.name]), heads))
             else:
                 out.append(ast.dump(s, include_attributes=False))
         return out
@@ -109,7 +131,7 @@ def skeleton(text, extracted=frozenset(), original=None):
     return walk(tree.body, [])
 
 
-def sentinels(tree, extracted, original):
+def sentinels(tree: ast.Module, extracted: frozenset[str], original: str) -> list[ast.stmt]:
     """The sentinel statements of a file as the extraction stages write them (the value an extracted function returns
     for a variable it left unbound): a top-level `_name = []` whose name is no word of the text `original` and is
     assigned by no other top-level statement, that stands directly before the def of a function named in `extracted`
@@ -146,12 +168,12 @@ def sentinels(tree, extracted, original):
     ]
 
 
-def call_depth(after, transformations):
+def call_depth(after: Files, transformations: list[Transformation]) -> int:
     """The longest chain of extracted functions calling one another in the program `after`. A call of an extracted
     function adds a stack frame over its caller's, so a chain of d of them adds d frames to every level of a
     recursion through the function they were extracted from."""
     extracted = {(m.path, m.helper) for m in transformations if m.kind == "outline"}
-    calls = {}
+    calls: dict[tuple[str, str], set[tuple[str, str]]] = {}
     for f, text in after.items():
         for n in ast.walk(ast.parse(text)):
             if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef):
@@ -163,12 +185,17 @@ def call_depth(after, transformations):
                     and (f, c.func.id) in extracted
                     and c.func.id != n.name
                 )
-    memo = {}
+    memo: dict[tuple[str, str], int] = {}
 
-    def depth(h):
+    def depth(h: tuple[str, str]) -> int:
         if h not in memo:
-            memo[h] = 0
+            memo[h] = 0  # a function met again on its own chain ends the chain
             memo[h] = 1 + max((depth(g) for g in calls.get(h, ())), default=0)
         return memo[h]
 
     return max((depth(h) for h in extracted), default=0)
+
+
+def digest(files: Files) -> str:
+    """A short digest of a program's text, for comparing the outputs of two runs."""
+    return hashlib.sha1(json.dumps(sorted(files.items())).encode()).hexdigest()[:12]

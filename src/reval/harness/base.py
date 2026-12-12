@@ -2,9 +2,9 @@
 
 A plugin is a module reval.harness.<name> whose PLUGIN satisfies Harness. It runs one fresh agent session on a prompt
 in a sandbox container the benchmark specifies, posts the session's events to the configuration's observers
-(reval.harness.observe) and records the session's usage in RECORD. A registered run names its harness
-(reval.benchmarks.scb.loop.RUNS); the one used is mini (mini-swe-agent, running on the host and acting in the
-sandbox). Benchmarks and baselines never see the internals of a harness.
+(reval.harness.observe) and records the session's usage in RECORD. The evaluation names its harness (cfg harness);
+the one used is mini (mini-swe-agent, running on the host and acting in the sandbox). Benchmarks and baselines never
+see the internals of a harness.
 """
 
 from __future__ import annotations
@@ -76,8 +76,11 @@ class Harness(Protocol):
 def cores() -> int:
     """The physical cores this process may run on. SMT siblings count once: tests run about half as fast on two
     siblings, which risks per-test timeouts."""
-    topo = lambda c, k: (Path(f"/sys/devices/system/cpu/cpu{c}/topology") / k).read_text()
-    return len({(topo(c, "physical_package_id"), topo(c, "core_id")) for c in os.sched_getaffinity(0)})
+
+    def topology(cpu: int, key: str) -> str:
+        return (Path(f"/sys/devices/system/cpu/cpu{cpu}/topology") / key).read_text()
+
+    return len({(topology(c, "physical_package_id"), topology(c, "core_id")) for c in os.sched_getaffinity(0)})
 
 
 def get(name: str) -> Harness:
@@ -133,18 +136,20 @@ def start(box: Sandbox, name: str) -> None:
 
 
 def stop(name: str) -> None:
+    """Removes container `name`; there may be none (the first attempt of a session)."""
     subprocess.run(["docker", "rm", "-f", name], capture_output=True)
 
 
 def usage(d: Path) -> dict:
-    """The USAGE of every session recorded under d, summed, and the number of sessions ("sessions")."""
-    records = [json.loads(f.read_text()) for f in d.rglob(RECORD)]
+    """The USAGE of every session recorded under d, summed in the order of their paths, and the number of sessions
+    ("sessions")."""
+    records = [json.loads(f.read_text()) for f in sorted(d.rglob(RECORD))]
     return {"sessions": len(records), **{k: sum(r[k] for r in records) for k in USAGE}}
 
 
 def backoff(d: Path) -> float:
-    """The retry waits (Harness.backoff) of every session recorded under d, summed."""
-    return sum(get(json.loads(f.read_text())["harness"]).backoff(f.parent) for f in d.rglob(RECORD))
+    """The retry waits (Harness.backoff) of every session recorded under d, summed in the order of their paths."""
+    return sum(get(json.loads(f.read_text())["harness"]).backoff(f.parent) for f in sorted(d.rglob(RECORD)))
 
 
 if __name__ == "__main__":  # python -m reval.harness.base <name>: installs the pinned release of the harness

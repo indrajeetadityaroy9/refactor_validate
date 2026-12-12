@@ -13,7 +13,7 @@ the model is registered at zero cost (reval.config.registry).
 
 What this module adapts to the harness (classes, prompts, guards and limits are the released ones, unedited):
 - MonitorCleanup (the observer, in the driver process) forwards each event, at a step together with the session's
-  history (Event.history), to a service process (`serve`: the driver's Python with SITE and this package on
+  history (Event.history), to a service process (`serve`: the driver's Python with site() and this package on
   PYTHONPATH) that drives the released code and streams back its rows, then the context.
 - Commands run in the session's running container through the released DockerEnvironment, attached to it instead of
   starting one (reval.harness.relay.Attached, as mini-swe-agent's sessions do).
@@ -31,6 +31,8 @@ What this module adapts to the harness (classes, prompts, guards and limits are 
 
 from __future__ import annotations
 
+import dataclasses
+import http
 import json
 import os
 import shlex
@@ -41,6 +43,8 @@ import urllib.request
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from pathlib import Path
+
 import yaml
 
 from reval.config import SRC, api_key, cfg, path, registry
@@ -48,8 +52,6 @@ from reval.harness import relay
 from reval.harness.observe import Event
 
 CONFIG = "mini-swe-agent/configs/swebench_monitor_cleanup_qwen480b.yaml"
-CODESLOP = path("ext") / "codeslop"
-SITE = path("ext") / f"cleanup/site-{sys.version_info[0]}.{sys.version_info[1]}"
 STATE = "/tmp/reval_cleanup"  # in the session's container: the git directories of the tasks
 LOCAL = "127.0.0.1"  # the service's address: only the driver posts to it
 GIT_ID = {
@@ -58,6 +60,16 @@ GIT_ID = {
     "GIT_COMMITTER_NAME": "cleanup",
     "GIT_COMMITTER_EMAIL": "cleanup@local",
 }
+
+
+def codeslop() -> Path:
+    """The checkout of the released code."""
+    return path("ext") / "codeslop"
+
+
+def site() -> Path:
+    """The packages of the service (src/reval/remote/setup.sh), for the driver's Python."""
+    return path("ext") / f"cleanup/site-{sys.version_info.major}.{sys.version_info.minor}"
 
 
 # ---------- the driver's side ----------
@@ -73,9 +85,9 @@ def service() -> str:
         if not SERVICE:
             env = {
                 **os.environ,
-                "PYTHONPATH": f"{SITE}{os.pathsep}{SRC}",
+                "PYTHONPATH": f"{site()}{os.pathsep}{SRC}",
                 "MSWEA_SILENT_STARTUP": "1",
-                "MSWEA_GLOBAL_CONFIG_DIR": str(SITE.parent / "mswea"),
+                "MSWEA_GLOBAL_CONFIG_DIR": str(site().parent / "mswea"),
                 "LITELLM_LOCAL_MODEL_COST_MAP": "True",
             }
             p = subprocess.Popen(
@@ -94,7 +106,7 @@ def service() -> str:
 class MonitorCleanup:
     """The observer of one trajectory; its model calls carry the trajectory's prompt-cache key."""
 
-    def __init__(self, cache_key: str):
+    def __init__(self, cache_key: str) -> None:
         self.cache_key = cache_key
 
     def __call__(self, event: Event, log: Callable[[dict], None]) -> str | None:
@@ -110,7 +122,7 @@ class MonitorCleanup:
             "output": event.output,
             "ok": event.ok,
             "history": event.history() if event.kind == "step" else None,
-            "exclude": workspace.EXCLUDE if event.kind == "start" else None,
+            "exclude": workspace.exclude() if event.kind == "start" else None,
             "cache_key": self.cache_key,
         }
         request = urllib.request.Request(service(), json.dumps(body).encode(), {"Content-Type": "application/json"})
@@ -126,7 +138,26 @@ class MonitorCleanup:
 # ---------- the service (host process `serve`) ----------
 
 
-TASKS: dict[tuple[str, str], dict] = {}  # (container, session) -> its task (a session posts one event at a time)
+@dataclasses.dataclass(slots=True)
+class Task:
+    """One session as a task of the released code: its prompt, the workspace's path in the container, the git
+    environment and the commit of its initial snapshot, the image of its container, and what the released agent
+    keeps between the steps of a task: the outcomes of the main steps (of the calls seen, in order), the diff last
+    cleaned, the cleanup model's call counter and the number of main steps."""
+
+    prompt: str
+    workspace: str
+    git_env: dict[str, str]
+    image: str
+    initial_commit: str
+    outcomes: list[str] = dataclasses.field(default_factory=list)
+    seen: list[str] = dataclasses.field(default_factory=list)
+    last_cleaned_diff: str = ""
+    n_calls: int = 0
+    steps: int = 0
+
+
+TASKS: dict[tuple[str, str], Task] = {}  # (container, session) -> its task (a session posts one event at a time)
 
 
 def in_container(container: str, env: dict, workdir: str, script: str) -> str:
@@ -143,7 +174,7 @@ def in_container(container: str, env: dict, workdir: str, script: str) -> str:
 
 def official_config(workspace: str) -> dict:
     """The released configuration of the monitor policy, with /testbed replaced by the workspace's path."""
-    return json.loads(json.dumps(yaml.safe_load((CODESLOP / CONFIG).read_text())).replace("/testbed", workspace))
+    return json.loads(json.dumps(yaml.safe_load((codeslop() / CONFIG).read_text())).replace("/testbed", workspace))
 
 
 def history(turns: list[dict], prompt: str) -> tuple[list[dict], list[str]]:
@@ -189,18 +220,9 @@ def start_task(event: dict, rows: Callable[[dict], None]) -> str:
     image = subprocess.run(
         ["docker", "inspect", "-f", "{{.Config.Image}}", container], check=True, capture_output=True, text=True
     ).stdout.strip()
-    TASKS[container, event["session"]] = {
-        "prompt": event["prompt"],
-        "workspace": workspace,
-        "git_env": git_env,
-        "image": image,
-        "initial_commit": commit,
-        "outcomes": [],
-        "seen": [],
-        "last_cleaned_diff": "",
-        "n_calls": 0,
-        "steps": 0,
-    }
+    TASKS[container, event["session"]] = Task(
+        prompt=event["prompt"], workspace=workspace, git_env=git_env, image=image, initial_commit=commit
+    )
     rows({"event": "task", "session": event["session"], "container": container, "initial_commit": commit})
     template = official_config(workspace)["agent"]["instance_template"]
     return template[template.index("## Automated Cleanup") : template.index("## Recommended Workflow")].strip()
@@ -214,32 +236,35 @@ def post_tool(event: dict, rows: Callable[[dict], None]) -> str | None:
     from minisweagent.models.litellm_model import LitellmModel
 
     container, state = event["container"], TASKS[event["container"], event["session"]]
-    workspace = state["workspace"]
+    workspace = state.workspace
     config = official_config(workspace)
-    messages, ran = history(event["history"], state["prompt"])
+    messages, ran = history(event["history"], state.prompt)
     outcomes = [(call, "ok") for call in ran]
     if event["call"] not in ran:  # the step's output is not in the transcript yet
         messages.append({"role": "user", "content": event["output"]})
         outcomes.append((event["call"], "ok" if event["ok"] else "error"))
-    seen = set(state["seen"])
+    seen = set(state.seen)
     for call, result in outcomes:
         if call not in seen:
-            state["seen"].append(call)
-            state["outcomes"].append(result)
-    state["steps"] += 1
-    steps = state["steps"]
+            state.seen.append(call)
+            state.outcomes.append(result)
+    state.steps += 1
+    steps = state.steps
 
     kwargs = {k: v for k, v in config["cleanup_model"]["model_kwargs"].items() if k != "aws_region_name"}
-    role = ["monitor"]
 
     class Model(LitellmModel):
-        def query(self, messages: list[dict], **kw) -> dict:
+        """The released model class, logging the usage of each call under the role it is made in."""
+
+        role = "monitor"
+
+        def query(self, messages: list[dict], **kw: object) -> dict:
             out = super().query(messages, **kw)
             u = out["extra"]["response"]["usage"]
             rows(
                 {
                     "event": "model_call",
-                    "role": role[0],
+                    "role": self.role,
                     "at_main_step": steps,
                     "usage": {"prompt_tokens": u["prompt_tokens"], "completion_tokens": u["completion_tokens"]},
                 }
@@ -264,21 +289,21 @@ def post_tool(event: dict, rows: Callable[[dict], None]) -> str | None:
             "extra_body": {"prompt_cache_key": event["cache_key"]},
         },
     )
-    llm.n_calls = state["n_calls"]
+    llm.n_calls = state.n_calls
     env_cfg = config["environment"]
     env = Container(
         container,
-        image=state["image"],
+        image=state.image,
         cwd=workspace,
         timeout=env_cfg["timeout"],
-        env=env_cfg["env"] | state["git_env"],
+        env=env_cfg["env"] | state.git_env,
     )
     agent = DefaultAgent(llm, env, cleanup_model=llm, **config["agent"])
     agent.messages = messages
-    agent.extra_template_vars = {"task": state["prompt"]}
-    agent._initial_commit_for_cleanup = state["initial_commit"]
-    agent._recent_step_outcomes.extend(state["outcomes"])
-    agent._last_cleaned_diff = state["last_cleaned_diff"]
+    agent.extra_template_vars = {"task": state.prompt}
+    agent._initial_commit_for_cleanup = state.initial_commit
+    agent._recent_step_outcomes.extend(state.outcomes)
+    agent._last_cleaned_diff = state.last_cleaned_diff
     agent.agent_steps = steps
 
     fire = agent._should_invoke_cleanup_now()
@@ -294,7 +319,7 @@ def post_tool(event: dict, rows: Callable[[dict], None]) -> str | None:
     )
     reply = None
     if fire:
-        role[0] = "cleanup"
+        llm.role = "cleanup"
         agent.invoke_agentic_intermittent_cleanup()
         rows(
             {
@@ -307,8 +332,8 @@ def post_tool(event: dict, rows: Callable[[dict], None]) -> str | None:
         )
         if agent.cleanup_log:
             reply = agent.messages[-1]["content"].replace("/testbed", workspace)
-    state["last_cleaned_diff"] = agent._last_cleaned_diff
-    state["n_calls"] = llm.n_calls
+    state.last_cleaned_diff = agent._last_cleaned_diff
+    state.n_calls = llm.n_calls
     return reply
 
 
@@ -327,7 +352,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         event = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        self.send_response(200)
+        self.send_response(http.HTTPStatus.OK)
         self.end_headers()
 
         def send(row: dict) -> None:
