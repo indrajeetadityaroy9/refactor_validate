@@ -1,0 +1,31 @@
+\section{Related Work}\label{sec:7-related}
+
+\paragraph{Code slop and technical debt in agent-written code.}
+In the history of 200 open-source projects, most code-smell instances were introduced when a file was created, and only 9\% of the removed instances were removed by refactoring~\cite{tufano2017smells}.
+An audit of model-generated software found that more capable models produced more bloated and more coupled code and that neither functional correctness nor detailed prompting mitigated this~\cite{zhu2026aismells}.
+\scb~\cite{orlanski2026slopcodebench} and the long-horizon code-slop study~\cite{codeslop_lh2026} measure code slop over a sequence of sessions instead of a single patch.
+This paper uses the two metrics of \scb on all three benchmarks.
+
+\paragraph{Solutions that act during the session.}
+In addition to the three solutions used as baselines, static-analysis feedback provided to the agent as a tool changed its refactorings from cosmetic to structural, with three to five times the token consumption~\cite{hagatulah2026cosmetic}.
+TRIM removes abandoned and speculative edits from the final patch by minimising the agent's trajectory~\cite{mathai2026trim}.
+All of these solutions depend on the model to produce the improved code.
+\reval differs in two respects: it uses no model, and it applies a transformation only after a static checker has accepted it.
+
+\paragraph{Refactoring and behaviour preservation.}
+Agents refactor frequently: in 12,256 agent pull requests, 26.1\% of the commits targeted refactoring, with limited measured improvement of code quality~\cite{horikawa2026agentic}.
+Existing test suites did not detect about one fifth of the model-generated refactorings that changed behaviour~\cite{dristi2026differential}.
+ACE presents a model-generated refactoring to the developer only after validating it~\cite{tornhill2025ace}.
+\reval uses no model and is restricted to transformations whose correctness condition can be stated on the source code.
+
+\paragraph{Validation of individual transformations.}
+Translation validation checks the output of each execution of a compiler against its input instead of verifying the compiler once~\cite{pnueli1998translation}.
+The alternative, a compiler that is proved correct in a proof assistant, requires a formal semantics of the language~\cite{leroy2009backend}.
+In a recent comparison on compiler optimisations implemented by a coding agent, proving an optimisation correct required about one order of magnitude more engineering effort than checking each of its executions~\cite{rinard2026credible}.
+The validator of \reval follows the translation validation approach, because Python has no formal semantics.
+
+\paragraph{Token consumption of coding agents.}
+Input tokens dominate the token consumption of coding agents~\cite{bai2026agentsmoney}.
+Context-editing techniques that shorten the context can increase the cost when they invalidate the prompt cache~\cite{contextprice2026}.
+Context pruning during the session reduced input tokens by 39.9--59.7\% without a loss of task performance~\cite{xiao2025agentdiet}.
+These techniques reduce the cost of a session and can be combined with \reval.

@@ -1,0 +1,113 @@
+\section{Evaluation Setup}
+\label{sec:5-setup}
+\label{sec:setup}
+
+\subsection{Research questions}
+\label{sec:setup-rqs}
+
+The research questions are listed in order of priority.
+\begin{description}
+\item[RQ1 (code slop).] Does \reval reduce erosion and verbosity compared with each baseline?
+\item[RQ2 (token consumption).] How many tokens does each approach consume?
+\item[RQ3 (time overhead).] How much execution time does each approach add to a session?
+\item[RQ4 (functional correctness).] Does \reval change the results of the hidden tests?
+\end{description}
+
+\subsection{Benchmarks}
+\label{sec:bench-scb}
+
+The evaluation uses three long-horizon benchmarks, in which an agent extends or re-implements a code base instead of resolving a single isolated issue.
+All three are used unmodified and scored by their own scorers.
+
+\paragraph{\scb}
+Section~\ref{sec:bench-metrics} introduced the benchmark~\cite{orlanski2026slopcodebench}.
+Each problem specifies one command-line application as a list of checkpoints, and the sequence of snapshots, one per checkpoint, is the \emph{trajectory} of a run.
+Each checkpoint has hidden tests that execute the application as a subprocess; the tests of earlier checkpoints are executed again at every later checkpoint as regression tests.
+The evaluation uses nine problems with 4 to 8 checkpoints each, 54 checkpoints in total, and runs every problem for all its checkpoints.
+
+\paragraph{\czero}\label{sec:bench-czero}
+In \czero, an agent re-implements a Python library~\cite{zhao2024commit0}.
+The agent receives the library's repository, in which the body of every documented function is removed and every other function is deleted, together with the library's documentation and its unit tests.
+A run consists of one session.
+In contrast to \scb, the tests used for scoring are visible to the agent.
+The evaluation uses the 16 libraries of the benchmark's \emph{lite} split.
+
+\paragraph{\swevo}\label{sec:bench-swevo}
+In \swevo, an agent evolves a real repository from one release to the next~\cite{le2025sweevo}.
+An instance provides the repository at one release and the release notes of the following release, and the agent must implement the changes that the release notes describe.
+A run consists of one session.
+The hidden tests are the tests of the following release.
+In this benchmark the agent's changes are a small part of a large code base written by human developers.
+The evaluation uses 41 of the benchmark's 48 instances; the remaining instances are excluded for every configuration, because the session of at least one baseline did not complete under the rate limit of the model provider.
+
+\subsection{Baselines and configurations}
+\label{sec:setup-model}
+
+Every session of every configuration uses one model, \pimodel with medium reasoning effort, and one harness, \minih 2.4.6~\cite{miniswe}, with the task prompt and the limits of each benchmark.
+All model calls are sent to one endpoint; the token counts are the usage values that the endpoint reports for each call.
+There are four baselines.
+\begin{itemize}
+\item \js: the unmodified agent with the task prompt of the benchmark.
+\item \as: the anti-slop prompt of \scb, used unchanged.
+\item \mitl: complexity feedback. The authors of Metrics-in-the-Loop did not release an implementation; the complexity-only variant was re-implemented from the paper's description, with its message text, its threshold of 6 and its measurement tool~\cite{lizard}. This threshold is stricter than the threshold of 10 in the definition of erosion.
+\item \mc: monitor-triggered cleanup. The authors' released implementation is used with its released prompts and limits; the monitor and the cleanup subagent use the same model as all other configurations.
+\end{itemize}
+\reval is applied after each baseline.
+\reval denotes \reval applied after \js.
+\reval{}+\as, \reval{}+\mitl and \reval{}+\mc denote \reval applied after the corresponding existing solution.
+
+\subsection{Metrics}
+\label{sec:setup-scoring}
+
+\paragraph{Code slop (RQ1).}
+Erosion and verbosity (Section~\ref{sec:bench-metrics}) are computed by \texttt{scb-check} in the version that \scb pins (0.1.3).
+On \scb, the reported value is the mean over the checkpoints of a trajectory, as in the benchmark.
+On \czero and \swevo, the same analyser is applied to the non-test Python code of the final snapshot.
+
+\paragraph{Token consumption (RQ2).}
+The token consumption of a configuration on a task is the number of tokens used to produce its code:
+\begin{equation}
+\label{eq:tokens}
+\mathrm{Tokens}=\sum_{\text{model calls}}\bigl(n_{\mathrm{in}} + n_{\mathrm{out}}\bigr).
+\end{equation}
+The sum covers every model call the configuration makes, including calls of monitors and subagents.
+$n_{\mathrm{in}}$ is the number of input tokens of a call and $n_{\mathrm{out}}$ the number of output tokens.
+Cached input tokens are counted in full, so the metric does not depend on a provider's cache pricing~\cite{contextprice2026}.
+
+\paragraph{Time overhead (RQ3).}
+Execution time is wall-clock time in seconds.
+For \reval, the time of the refactoring and the time of the two test executions are reported separately from the session time.
+The time a session waited because of provider rate limits is reported separately, because it depends on the load of the model endpoint and not on the approach.
+
+\paragraph{Functional correctness (RQ4).}
+Functional correctness is computed by the unmodified scorer of each benchmark.
+On \scb, the metric is the \emph{test pass rate}: the share of a checkpoint's hidden tests that pass, averaged over checkpoints.
+On \czero, it is the share of the library's unit tests that pass.
+On \swevo, it is the benchmark's \emph{Fix Rate}: the share of the tests required to change from failing to passing that pass, set to zero if any test that was required to continue passing fails~\cite{le2025sweevo}.
+
+\subsection{Evaluation designs}
+\label{sec:setup-designs}
+
+\paragraph{Trajectories.}
+On \scb, \reval is applied after every session, and the next session starts from the output of \reval (Eq.~\ref{eq:loop}).
+This design measures the effect that accumulates over checkpoints, including any effect of the refactored code on the code the agent writes next.
+Its disadvantage is that two trajectories also differ because model output is non-deterministic: two executions of the same agent on the same checkpoint do not produce the same code.
+Trajectories are run for \reval after the unmodified agent, after the anti-slop prompt and after complexity feedback.
+
+\paragraph{Paired analysis.}
+To separate the effect of \reval from this non-determinism, \reval is also applied once to every snapshot that a baseline recorded.
+The snapshot $b$ and the output $x$ of \reval are then evaluated on the same hidden tests.
+The two versions differ only by the transformations of \reval, and the token consumption of \reval{}+M is equal to that of M.
+On \czero and \swevo, a run consists of one session, so the paired analysis is the only design: for a baseline M, \reval{}+M is \reval applied to the snapshot of M.
+
+\subsection{Testing the validator}
+\label{sec:setup-validator}
+
+The behaviour preservation property of Section~\ref{sec:properties} holds only if the validator rejects every transformation that changes behaviour.
+The validator was tested in three ways.
+None of them uses the hidden tests of the benchmarks.
+\begin{itemize}
+\item \textbf{Seeded faulty transformations (mutation testing of the validator).} For every transformation that the validator accepted on a set of recorded snapshots, faulty variants were generated, each with one specific fault (for example, a missing parameter, an output that is not returned, two exchanged statements, or an extracted function with a name that is already used). The validator must reject every variant.
+\item \textbf{Adversarial test programs.} A separate coding agent, which took no part in the implementation and was instructed to find accepted transformations that change behaviour, wrote programs for this purpose. Each program was executed before and after \reval, and output, exit status and exceptions were compared. Every program with a difference resulted either in a correction of the validator or in one of the stated assumptions A1--A4.
+\item \textbf{Generated programs (differential testing).} For each kind of fragment that the validator accepts, random programs that contain such a fragment were generated, and their behaviour before and after \reval was compared.
+\end{itemize}

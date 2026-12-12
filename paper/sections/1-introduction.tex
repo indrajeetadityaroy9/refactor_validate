@@ -1,0 +1,69 @@
+\section{Introduction}\label{sec:1-introduction}
+
+Coding agents are evaluated mainly on functional correctness: whether their code passes \emph{hidden tests} that the agent cannot access.
+On long-horizon tasks, an agent works over many \emph{sessions}; a session is one run of the harness on one task with a fresh context, and each session extends the code that earlier sessions produced.
+The maintainability of that code is usually not measured.
+
+\scb~\cite{orlanski2026slopcodebench} measures what happens to that code.
+Each of its problems is a sequence of \emph{checkpoints}.
+Every checkpoint is a specification that extends the same software, and at each checkpoint the agent receives only the new specification and the code from the previous checkpoint.
+In addition to functional correctness, the benchmark reports two maintainability metrics.
+\emph{Erosion} is the share of the code's complexity that is located in functions with cyclomatic complexity above 10.
+\emph{Verbosity} is the share of source lines for which a static analyser reports redundant or duplicated code.
+Section~\ref{sec:bench-metrics} defines both metrics.
+Across 15 agents, erosion increased in 77\% of the runs and verbosity in 75.5\%, and agent-written code was 2.0 times more eroded and 2.3 times more verbose than 473 open-source Python repositories~\cite{orlanski2026slopcodebench}.
+The benchmark calls this accumulated, functionally unnecessary code structure \emph{code slop}.
+This paper uses the same term and measures code slop by erosion and verbosity.
+
+Code slop is a form of technical debt, and it persists.
+In 200 open-source projects, 80\% of code-smell instances were never removed after their introduction~\cite{tufano2017smells}.
+After projects adopted a coding agent, the number of static-analysis warnings and the code complexity increased persistently, and this increase was a major factor in a later decrease of development velocity~\cite{he2026speed}.
+Developers report that agent-written slop increases code-review effort~\cite{baltes2026endless}.
+
+\paragraph{Existing solutions rely on the model.}
+Three types of solution have been evaluated: an anti-slop instruction in the prompt~\cite{orlanski2026slopcodebench}, complexity feedback sent to the agent during the session~\cite{chapados2026metrics}, and a monitor that starts a cleanup subagent when the code has degraded~\cite{codeslop_lh2026}.
+All three act inside the session and ask the model to write cleaner code.
+They have two limitations (Section~\ref{sec:3-agents}).
+First, each one increases token consumption: the instruction or the feedback stays in the context for the rest of the session, or additional model calls are made.
+Second, none of them verifies that the cleanup preserved behaviour.
+The only check is the set of tests that the agent decides to run.
+
+\paragraph{Observation.}
+Erosion depends on where code is located, not on what the code computes.
+A function exceeds the complexity threshold because its body contains too many decision points (branches, loops, exception handlers).
+The \emph{Extract Function} refactoring moves a sequence of statements into a new function.
+It removes decision points from the original function and does not change the computation.
+The refactoring requires no model, and its behaviour preservation can be checked by static analysis of the source code.
+In addition, the code is the only state shared between sessions.
+A refactoring applied between two sessions therefore does not enter the context: it consumes no tokens and requires no change to the agent, its prompt or its harness.
+
+\paragraph{Approach.}
+This paper presents \reval (\emph{Refactor, then Validate}), a refactoring approach that runs after each session and makes no model call.
+\reval is a \emph{harness-adjacent component}: it is executed next to the harness, between two sessions, and it does not modify the harness, the prompt or the agent's loop.
+\reval applies Extract Function refactorings to the functions above the complexity threshold, selects the statements to extract by dynamic programming, and additionally applies six local syntax transformations.
+Each transformation must be accepted by a \emph{validator}: a static checker that analyses the source code before and after the transformation and accepts only if it can establish that behaviour is preserved.
+\reval keeps the transformed code only if a cost computed by the benchmark's static analyser has decreased and the test suite available in the workspace produces identical results on both versions; otherwise it keeps the session's code.
+The name states the two steps of the approach: a refactoring is first proposed and is applied only after it has been validated.
+Because \reval operates only on the code between sessions, it can be applied after the unmodified agent and after any of the existing solutions.
+
+\paragraph{Evaluation and results.}
+\reval is compared with four baselines: the unmodified agent and one representative of each type of existing solution.
+All configurations use the same model and the same harness, and all are scored by the unmodified scorers of three long-horizon benchmarks: \scb; \czero~\cite{zhao2024commit0}, in which an agent re-implements a library from function stubs; and \swevo~\cite{le2025sweevo}, in which an agent evolves a real repository from one release to the next.
+On \scb, the comparison gives the following results.
+\begin{itemize}
+\item \emph{Unmodified agent.} \reval reduces erosion by \ERedPct\% (from \EJS{} to \EReval{}) and verbosity by \VRedPct\% (from \VJS{} to \VReval{}). It makes no model call, adds a median of \AddedMed{} seconds per session, and it changes the result of no hidden test, apart from tests whose result is nondeterministic.
+\item \emph{Anti-slop prompt.} \reval has lower erosion (\EReval{} against \EAS{}), lower verbosity (\VReval{} against \VAS{}) and a higher test pass rate (\PassReval\% against \PassAS\%).
+\item \emph{Complexity feedback (Metrics-in-the-Loop), the most recent solution.} \reval has a higher test pass rate (\PassReval\% against \PassMI\%) and needs \AddedMed{} seconds of local computation where complexity feedback makes a session \SecOverMI{} seconds longer. \reval itself consumes no tokens: applied to the snapshots of the unmodified agent, it consumes the tokens of the unmodified agent, \TokJsVsMI\% fewer than complexity feedback. Its verbosity is \VReval{} against \VMI{}.
+\item \emph{Monitor-triggered cleanup.} \reval consumes \TokRevalVsMC\% fewer tokens and has erosion \EReval{} instead of \EMC{}.
+\item \emph{Combination.} Applied to the code that each existing solution produced, \reval reduced erosion on \PairImprovedE{} of \PairWithE{} snapshots and verbosity on \PairImprovedV{} of \PairRows{}, and increased neither on any snapshot. In the trajectories, complexity feedback with \reval after every session has the least code slop of all configurations (erosion \ERevalMI{}, verbosity \VRevalMI{}), with a higher test pass rate (\PassRevalMI\% against \PassMI\%) and fewer tokens (\TokRevalMI{} against \TokMI{}) than complexity feedback alone.
+\end{itemize}
+On \czero, \reval reduces the erosion of the unmodified agent's libraries from \CzeroEJS{} to \CzeroERevalJS{} and brings the code of every baseline to the erosion that complexity feedback reaches (\CzeroERevalMI{} to \CzeroERevalAS{}), without tokens and with identical results of the official unit tests.
+On the large repositories of \swevo, the validator's check for code that inspects its own execution refuses almost all transformations, and code and test results remain unchanged.
+
+\paragraph{Contributions.}
+This paper makes three contributions.
+\begin{itemize}
+\item \reval, a refactoring approach without model calls that reduces code slop between agent sessions. It applies validated Extract Function refactorings and local syntax transformations, selected by dynamic programming under a cost defined by the benchmark's static analyser (Section~\ref{sec:4-method}).
+\item A static validator for these transformations on Python code. The validator states the assumptions it depends on and is tested with seeded faulty transformations, all of which it must reject (Sections~\ref{sec:4-method} and~\ref{sec:5-setup}).
+\item An evaluation on \scb, \czero and \swevo against four baselines. It includes a paired analysis that applies \reval to the exact code each baseline produced, which removes the variation between sessions from the comparison (Section~\ref{sec:6-results}).
+\end{itemize}

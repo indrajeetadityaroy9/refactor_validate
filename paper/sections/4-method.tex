@@ -1,0 +1,399 @@
+\section{ReVal: Refactor, then Validate}
+\label{sec:4-method}
+
+\reval is executed after each session, outside the harness, and applies a source-to-source transformation to the snapshot of that session, that is, to the source files and tests in the agent's workspace (Section~\ref{sec:bench-metrics}).
+Let $P_t$ be the snapshot that the session of checkpoint $t$ produces.
+\reval computes a transformed snapshot $P'_t$, and the next session starts from $P'_t$:
+\begin{equation}
+\label{eq:loop}
+P_t = \mathrm{session}(\text{specification}_t,\ P'_{t-1}), \qquad P'_t = \mathrm{ReVal}(P_t).
+\end{equation}
+The session is the unmodified agent or the agent with any of the existing solutions of Section~\ref{sec:3-agents}.
+On \czero and \swevo, a run consists of one session, so \reval is applied once.
+\reval has no access to the specification, implements no functionality, and refactors only code that the session wrote.
+
+Figure~\ref{fig:pipeline} shows the three stages of \reval.
+Stage~1 selects transformations that decrease a cost function.
+Stage~2 checks each selected transformation with a static analysis, the \emph{validator}, and discards every transformation that the validator does not accept.
+Stage~3 executes the workspace test suite on both versions and decides whether to commit the transformed code.
+The method of Figure~\ref{fig:extract} is used as the running example.
+The description uses Python, the language of the three benchmarks.
+
+\begin{figure*}[t]
+\centering
+\resizebox{0.97\textwidth}{!}{%
+\begin{tikzpicture}[font=\footnotesize, >={Stealth[length=2mm]},
+  comp/.style={draw, rounded corners=2pt, align=center, inner sep=3pt, minimum height=8mm, fill=black!5},
+  io/.style={draw, align=center, inner sep=3pt, minimum height=7mm},
+  grp/.style={draw, rounded corners=5pt, inner sep=7pt},
+  lab/.style={font=\scriptsize, align=center}]
+% ---- harness with its inner loop
+\node[comp, minimum width=17mm] (model) at (0,0) {Model};
+\node[comp, minimum width=17mm] (ctx) at (0,-1.4) {Context};
+\node[comp, minimum width=24mm] (tools) at (3.7,0) {Tool execution};
+\draw[->] (model.north east) to[bend left=22] node[lab, above, inner sep=1pt]{tool calls} (tools.north west);
+\draw[->] (tools.south west) to[bend left=22] node[lab, below, inner sep=1pt]{tool output} (model.south east);
+\draw[<->] (model) -- (ctx);
+\node[lab, anchor=west] at (1.25,-1.4) {inner loop: repeats\\until the model stops};
+\node[grp, fit=(model)(tools)(ctx), inner ysep=16pt, inner xsep=9pt] (harness) {};
+\node[font=\footnotesize\bfseries, anchor=south west] at ([yshift=0.5mm]harness.north west) {Harness: session $t$};
+% ---- task input
+\node[io, anchor=south east] (spec) at ([yshift=4mm]harness.north east) {specification of checkpoint $t$};
+\draw[->] (spec.south) -- (spec.south |- harness.north);
+% ---- workspace
+\node[io, minimum width=52mm] (ws) at (1.85,-3.55) {Workspace (sandbox): code and tests};
+\draw[<->] (tools.south) -- node[lab, right, pos=0.8]{read, edit, run} (tools.south |- ws.north);
+% ---- ReVal
+\node[comp] (sel) at (8.4,-0.7) {1.\ Select\\transformations\\{\scriptsize (dynamic programming)}};
+\node[comp, right=4mm of sel] (val) {2.\ Validate\\each one\\{\scriptsize (static check)}};
+\node[comp, right=4mm of val] (tst) {3.\ Regression\\test check\\{\scriptsize (workspace test suite)}};
+\draw[->] (sel) -- (val);
+\draw[->] (val) -- (tst);
+\node[grp, dashed, fit=(sel)(val)(tst), label={[anchor=south west, font=\footnotesize\bfseries]north west:\reval: harness-adjacent component, no model call}] (cmc) {};
+% ---- outer loop
+\draw[->, thick] (ws.east) -| node[lab, above, pos=0.22]{snapshot $P_t$} node[lab, below, pos=0.22]{when the session ends} (sel.south);
+\draw[->, thick] (tst.south) |- node[lab, below, pos=0.75]{$P'_t$: the transformed code, or $P_t$ unchanged} ([yshift=-8mm]ws.south) -- (ws.south);
+\draw[->, thick, dashed] (ws.west) -| ([xshift=-7mm]harness.west) -- (harness.west);
+\node[lab, anchor=east] at ([xshift=-9mm,yshift=-14mm]harness.west) {outer loop:\\session $t{+}1$ starts\\from $P'_t$ with a\\fresh context};
+\end{tikzpicture}%
+}
+\caption{The harness and \reval. Inside a session, the harness runs the inner loop between the model and the tools, which read and edit the workspace. When the session ends, \reval takes the snapshot $P_t$, applies its three stages outside the harness, and writes the result $P'_t$ back to the workspace. The next session starts from $P'_t$; \reval never enters the context.}
+\label{fig:pipeline}
+\end{figure*}
+
+\subsection{Terms and notation}
+\label{sec:terms}
+
+Five terms are used throughout this section.
+Table~\ref{tab:notation} lists the symbols.
+\begin{itemize}
+\item A \emph{function} is a function or method definition.
+\item A \emph{code block} is the list of statements at one level of indentation: the body of a function, of a branch of an \texttt{if} statement, of a loop, or of a \texttt{try} or \texttt{with} statement. A statement that contains code blocks, such as an \texttt{if} statement, is a \emph{compound statement}. In Figure~\ref{fig:extract} (left), the body of \texttt{operand} is a code block with five statements (lines 2, 3--5, 6--7, 8--17 and 18), and lines 10--17 are a code block nested in the fourth statement.
+\item A \emph{fragment} is one statement or several consecutive statements of the same code block. In Figure~\ref{fig:extract} (left), lines 8--18 are a fragment: the fourth and the fifth statement of the body.
+\item A \emph{decision point} is a place where control flow can branch: an \texttt{if}, \texttt{elif}, loop or exception handler, a boolean operator (\texttt{and}, \texttt{or}), or a conditional expression. In Figure~\ref{fig:extract}, every decision point is printed in red.
+\item The \emph{decision count} $c(s)$ of a statement $s$ is the number of decision points in $s$ itself, that is, in its own condition and expressions, without the code blocks nested in $s$. It is obtained by counting the constructs listed above in the AST of $s$; this is the counting rule of the static analyser, and no value is estimated or learned. In Figure~\ref{fig:extract} (left), the decision count of a statement is the number of red tokens in its own lines: the statement in lines 6--7 has $c = 3$ (\texttt{if}, \texttt{or}, \texttt{or}); the \texttt{if} statement in lines 8--17 has $c = 3$ (\texttt{if}, \texttt{and}, \texttt{and} in lines 8--9), and the statements of its nested code block have the counts 1 (line 10), 2 (lines 14--15) and 0 (all others).
+\end{itemize}
+
+The cyclomatic complexity of a function $f$ is one plus the decision counts of all its statements, including the statements in nested code blocks:
+\begin{equation}
+\label{eq:cc}
+\mathrm{CC}(f) = 1 + \sum_{s \in f} c(s) .
+\end{equation}
+For \texttt{operand} in Figure~\ref{fig:extract}, $\mathrm{CC} = 1 + (0 + 1 + 3 + 3) + (1 + 0 + 0 + 2 + 0 + 0) + 0 = 11$: the first group are the first four statements of the body, the second group the six statements nested in the fourth, and the last term is the final \texttt{return}.
+
+\begin{table}[t]
+\caption{Notation of Section~\ref{sec:4-method}.}
+\label{tab:notation}
+\footnotesize
+\begin{tabular}{@{}lp{0.74\columnwidth}@{}}
+\toprule
+Symbol & Meaning \\
+\midrule
+$P_t$, $P'_t$ & snapshot (workspace content) before and after \reval at checkpoint $t$ \\
+$\mathrm{CC}(f)$ & cyclomatic complexity of function $f$ \\
+$\tau$ & complexity threshold of the static analyser, $\tau = 10$ \\
+$[z]_+$ & positive part: $[z]_+ = \max(0, z)$ \\
+$\langle s_1, \dots, s_n \rangle$ & code block with statements $s_1$ to $s_n$ \\
+$c(s)$ & decision count of statement $s$: decision points in $s$ itself \\
+$F$ & fragment: consecutive statements of one code block \\
+$\mathrm{ov}(F)$ & call overhead of $F$: decision points that the call of the extracted function needs \\
+$\mathcal{S}$ & selection: the set of fragments that are extracted from one function \\
+$\mathrm{OPT}(i, d)$ & optimal value of a subproblem of the selection (Section~\ref{sec:selection}) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Cost function}
+\label{sec:cost}
+
+\reval needs a measure that says whether one version of the code is better than another.
+The measure has three components.
+\begin{itemize}
+\item \emph{Excess complexity}: the number of decision points above the threshold, summed over all functions of a snapshot $P$:
+\begin{equation}
+\label{eq:excess}
+\mathrm{Excess}(P) = \sum_{f \in P} \bigl[\mathrm{CC}(f) - \tau\bigr]_+ .
+\end{equation}
+A function with $\mathrm{CC}(f) = 13$ contributes 3; a function with $\mathrm{CC}(f) \le 10$ contributes 0.
+\item \emph{Flagged lines}: $\mathrm{Flagged}(P)$ is the number of lines for which the analyser reports a warning. It is the numerator of verbosity in Eq.~\ref{eq:verbosity}.
+\item \emph{Size}: $\mathrm{Size}(P)$ is the number of nodes of the abstract syntax tree (AST) of $P$. Names, layout and the choice between equivalent notations (for example a \texttt{match} statement and the corresponding \texttt{if} chain) do not change it.
+\end{itemize}
+The cost function is the triple
+\begin{equation}
+\label{eq:cost}
+\mathrm{Cost}(P) = \bigl(\mathrm{Excess}(P),\ \mathrm{Flagged}(P),\ \mathrm{Size}(P)\bigr).
+\end{equation}
+Two triples are compared in \emph{lexicographic order}: the triple with the smaller first component is smaller; if the first components are equal, the second components decide; if these are also equal, the third components decide.
+\reval therefore first reduces excess complexity, then flagged lines, then size.
+
+The cost function uses the two counts instead of the metrics erosion and verbosity for one reason.
+Erosion and verbosity are ratios, and a ratio decreases when code that has no effect on behaviour is added.
+The two counts are absolute numbers, and added code cannot decrease them.
+Decision points and nodes are counted on a normalised form of the code, in which equivalent notations are counted alike: a \texttt{match} statement and a call through a literal table of functions are counted as the equivalent \texttt{if} chain, and a variable that is assigned once and read once is counted at its read. A change of notation alone therefore cannot reduce the cost.
+$\mathrm{Excess}(P) = 0$ implies an erosion of zero, because no function is above the threshold.
+Because size is the last component, \reval does not split or change code unless the change reduces the excess complexity or the flagged lines.
+
+\subsection{Stage 1: extracting one fragment}
+\label{sec:rewrites}
+
+The main transformation of \reval is the Extract Function refactoring~\cite{fowler2018refactoring}.
+Extracting a fragment $F$ replaces $F$ by a call to a new module-level function, the \emph{extracted function}, whose body is $F$.
+Three rules connect the extracted function to the original code.
+\begin{itemize}
+\item \emph{Inputs.} The variables that $F$ reads become the parameters of the extracted function.
+\item \emph{Outputs.} The variables that $F$ assigns and that are read after $F$ are returned and assigned at the call.
+\item \emph{Exits.} Control can leave $F$ in different ways: by reaching the end of $F$, or by a \texttt{return}, \texttt{break} or \texttt{continue} statement inside $F$. If only one of these ways can occur, the call needs no test. For every additional way, the extracted function returns a status value, and the calling code tests this value and performs the same jump. Each such test is one decision point in the calling function.
+\end{itemize}
+The \emph{call overhead} $\mathrm{ov}(F)$ is the number of decision points that the call of the extracted function adds to the calling function.
+In most cases, $\mathrm{ov}(F)$ is the number of ways in which control can leave $F$, minus one.
+
+In Figure~\ref{fig:extract}, $F$ is lines 8--18.
+$F$ reads five variables, which become the parameters.
+$F$ assigns \texttt{name} and \texttt{column}, but no statement after $F$ reads them, so there are no outputs.
+Control leaves $F$ only by \texttt{return} (a raised exception passes through the call unchanged), so $\mathrm{ov}(F) = 0$: the call is a single \texttt{return} statement (line 21 on the right).
+
+If the session started from an existing repository, as on \czero and \swevo, functions that the session neither created nor changed are not transformed.
+\reval therefore changes only the code that the session wrote.
+
+\subsection{Stage 1: selecting the fragments}
+\label{sec:selection}
+
+A function above the threshold usually contains many fragments that could be extracted, and several fragments can be extracted together.
+\reval computes the best selection exactly, by dynamic programming.
+
+\paragraph{Problem.}
+Let $f$ be a function with $\mathrm{CC}(f) > \tau$.
+A \emph{selection} $\mathcal{S}$ is a set of fragments of $f$ with two properties: every fragment can be extracted (it satisfies the conditions of Section~\ref{sec:validator}), and any two fragments are either nested (one contains the other) or disjoint (they share no statement).
+Extracting all fragments of $\mathcal{S}$ produces $|\mathcal{S}| + 1$ functions: one extracted function per fragment, and the function $f$ without the extracted fragments.
+These functions are denoted $f_0, \dots, f_{|\mathcal{S}|}$.
+By Eq.~\ref{eq:cc}, a statement that remains in $f_k$ contributes its decision count to $\mathrm{CC}(f_k)$. A fragment that is extracted from $f_k$ no longer contributes the decision counts of its statements; it contributes only its call overhead:
+\begin{equation}
+\label{eq:part}
+\mathrm{CC}(f_k) = 1 + \sum_{s \text{ remains in } f_k} c(s) + \sum_{F \text{ extracted from } f_k} \mathrm{ov}(F) .
+\end{equation}
+
+\paragraph{Objective.}
+Among all selections, \reval chooses the one that minimises the following triple in lexicographic order:
+\begin{equation}
+\label{eq:key}
+\mathrm{Obj}(\mathcal{S}) = \Bigl(\ \sum_{k} \bigl[\mathrm{CC}(f_k) - \tau\bigr]_+,\ \ |\mathcal{S}|,\ \ \sum_{k} \mathrm{CC}(f_k)^2\ \Bigr) .
+\end{equation}
+The first component is the excess complexity that remains (Eq.~\ref{eq:excess}).
+The second component is the number of extracted functions; it prevents extractions that are not needed.
+The third component prefers balanced results: for a fixed total number of decision points, the sum of squares is smallest when all functions have the same complexity, which leaves each function room below the threshold for later extensions.
+If two selections have the same triple, the one that adds less code is chosen.
+
+\paragraph{Idea of the algorithm.}
+The algorithm reads the statements of a code block from the first to the last.
+For each statement it has two choices: the statement remains in the current function, or the statement is the first statement of a fragment that is extracted.
+The effect of these choices on the rest of the code block is described by one number: the number $d$ of decision points that the code block adds to the current function.
+All other effects are fixed once a fragment has been extracted, because every component of Eq.~\ref{eq:key} is a sum with one term per function.
+This property (optimal substructure) allows dynamic programming, as in the knapsack problem: the decision counts correspond to the item sizes of a knapsack problem, and $d$ to the capacity that is already used.
+
+\paragraph{Subproblems.}
+Let $\langle s_1, \dots, s_n \rangle$ be a code block.
+For a position $i$ and an integer $d \ge 0$, let $\mathrm{OPT}(i, d)$ be the smallest objective value of the functions that are extracted from $s_i, \dots, s_n$, over all selections in which $s_i, \dots, s_n$ add exactly $d$ decision points to the current function.
+Objective values are triples as in Eq.~\ref{eq:key}; they are added component by component and compared in lexicographic order.
+A complete function with $d$ decision points has $\mathrm{CC} = 1 + d$ (Eq.~\ref{eq:cc}). By Eq.~\ref{eq:key}, it contributes $[1 + d - \tau]_+$ to the first component, nothing to the second, and $(1 + d)^2$ to the third; this contribution is denoted
+\begin{equation}
+\label{eq:partkey}
+h(d) = \bigl(\,[1 + d - \tau]_+,\ 0,\ (1 + d)^2\,\bigr) .
+\end{equation}
+
+\paragraph{Recurrence.}
+After the last statement nothing is left: $\mathrm{OPT}(n{+}1, 0) = (0, 0, 0)$.
+For $i \le n$, the two choices for statement $s_i$ give
+\begin{align}
+\label{eq:dp}
+\mathrm{OPT}(i, d) &= \min\bigl(\mathrm{Stay}(i, d),\ \mathrm{Extract}(i, d)\bigr), \\
+\label{eq:stay}
+\mathrm{Stay}(i, d) &= \mathrm{OPT}\bigl(i{+}1,\ d - c(s_i)\bigr), \\
+\label{eq:extract}
+\mathrm{Extract}(i, d) &= \min_{F} \Bigl( \mathrm{new}(F) + \mathrm{OPT}\bigl(k{+}1,\ d - \mathrm{ov}(F)\bigr) \Bigr).
+\end{align}
+$\mathrm{Stay}$ is the choice that $s_i$ remains: $s_i$ adds its decision count $c(s_i)$ to the current function, so the rest of the code block, from position $i + 1$, must add the remaining $d - c(s_i)$.
+$\mathrm{Extract}$ is the choice that a fragment is extracted: the minimum is taken over all fragments $F = \langle s_i, \dots, s_k \rangle$ that start at $s_i$ and can be extracted. Only the call overhead $\mathrm{ov}(F)$ is added to the current function, so the rest of the code block, from position $k + 1$, must add the remaining $d - \mathrm{ov}(F)$; $\mathrm{new}(F)$ is the objective value of the extracted function:
+\begin{equation}
+\label{eq:close}
+\mathrm{new}(F) = (0, 1, 0) + \min_{d'} \bigl( \mathrm{OPT}_F(1, d') + h(d') \bigr) .
+\end{equation}
+Here $\mathrm{OPT}_F$ is the same table computed for the statements of $F$, so fragments inside $F$ can be extracted as well, and $(0, 1, 0)$ counts the extracted function.
+If $s_i$ is a compound statement, the recurrence is also applied to the code blocks nested in $s_i$, and the decision points that they keep are added to $d$ together with $c(s_i)$; Eq.~\ref{eq:stay} omits this case for readability.
+
+\paragraph{Result and running time.}
+For the body $\langle s_1, \dots, s_n \rangle$ of the function $f$, the optimal objective value is $\min_d \bigl( \mathrm{OPT}(1, d) + h(d) \bigr)$, where $h(d)$ accounts for $f$ itself.
+The selected fragments are obtained by storing, for every subproblem, the choice that produced the minimum.
+For a code block of $n$ statements in a function with $D$ decision points, the algorithm needs $O(n^2 (nD + D^2))$ operations.
+The algorithm is exact: it uses no heuristic and no sampling.
+It is a variant of the optimal partitioning of sibling nodes in a tree~\cite{kanne2006sibling}.
+
+\paragraph{Worked example.}
+The algorithm is now applied to the method \texttt{operand} of Figure~\ref{fig:extract} with $\tau = 10$.
+Table~\ref{tab:dp} contains all numbers of the example.
+
+\emph{Step 1: decision counts.}
+The body of \texttt{operand} is the code block $\langle s_1, \dots, s_5 \rangle$.
+The decision counts are $c(s_1) = 0$, $c(s_2) = 1$, $c(s_3) = 3$, $c(s_4) = 3$ and $c(s_5) = 0$, and the code block nested in $s_4$ contains 3 more decision points (Table~\ref{tab:dp}, top).
+By Eq.~\ref{eq:cc}, $\mathrm{CC}(\texttt{operand}) = 1 + 10 = 11 > \tau$.
+
+\emph{Step 2: the objective of one selection.}
+Consider the selection that extracts the fragment $F = \langle s_4, s_5 \rangle$.
+Control leaves $F$ only by \texttt{return}, so $\mathrm{ov}(F) = 0$.
+The statements $s_1$, $s_2$ and $s_3$ remain in \texttt{operand}, so Eq.~\ref{eq:part} gives $\mathrm{CC}(\texttt{operand}) = 1 + (0 + 1 + 3) + 0 = 5$.
+The extracted function consists of $s_4$, its nested code block and $s_5$, so its complexity is $1 + (3 + 3 + 0) = 7$.
+By Eq.~\ref{eq:key}, the objective of this selection is $\bigl([5 - 10]_+ + [7 - 10]_+,\ 1,\ 5^2 + 7^2\bigr) = (0, 1, 74)$.
+Extracting $s_4$ alone is worse: control can leave $s_4$ by \texttt{return} or by reaching its end, so the calling code must test which of the two happened and $\mathrm{ov}(F) = 1$. The complexities are then $1 + (0 + 1 + 3) + 1 = 6$ and $7$, and the objective is $(0, 1, 6^2 + 7^2) = (0, 1, 85)$.
+
+\emph{Step 3: the dynamic programme.}
+The algorithm does not enumerate the selections.
+It computes $\mathrm{OPT}(i, d)$ from the last statement to the first; Table~\ref{tab:dp} (bottom) lists the entries that the following steps derive.
+\begin{itemize}
+\item $i = 5$: $s_5$ has no decision point, so $\mathrm{OPT}(5, 0) = (0, 0, 0)$.
+\item $i = 4$: if $s_4$ remains, $s_4$ and its nested code block add 6 decision points and nothing is extracted: $\mathrm{OPT}(4, 6) = (0, 0, 0)$.
+If $\langle s_4, s_5 \rangle$ is extracted, Eq.~\ref{eq:close} gives $\mathrm{new}(F) = (0, 1, 0) + h(6) = (0, 1, 49)$, and $\mathrm{ov}(F) = 0$ decision points are added: $\mathrm{OPT}(4, 0) = (0, 1, 49)$.
+If $\langle s_4 \rangle$ is extracted, $\mathrm{new}(F)$ is the same and $\mathrm{ov}(F) = 1$: $\mathrm{OPT}(4, 1) = (0, 1, 49)$.
+If only the code block nested in $s_4$ is extracted, the extracted function has 3 decision points, $\mathrm{new} = (0, 1, 0) + h(3) = (0, 1, 16)$, and the 3 decision points of the condition of $s_4$ remain: $\mathrm{OPT}(4, 3) = (0, 1, 16)$.
+\item $i = 3, 2, 1$: these statements remain and add $3 + 1 + 0 = 4$ decision points (Eq.~\ref{eq:stay}), so $\mathrm{OPT}(1, d + 4) = \mathrm{OPT}(4, d)$. One further entry comes from extracting $\langle s_3, s_4, s_5 \rangle$, a function with 9 decision points: $\mathrm{OPT}(1, 1) = (0, 1, 0) + h(9) = (0, 1, 100)$.
+\item Result: $h(d)$ is added for \texttt{operand} itself. For $d = 4$ this gives $(0, 1, 49) + h(4) = (0, 1, 49 + 25) = (0, 1, 74)$; the other entries of Table~\ref{tab:dp} give $(1, 0, 121)$, $(0, 1, 80)$, $(0, 1, 85)$ and $(0, 1, 104)$.
+\end{itemize}
+The smallest value over all entries in lexicographic order is $(0, 1, 74)$.
+The algorithm therefore extracts $\langle s_4, s_5 \rangle$: no excess complexity remains, one function is extracted, and the complexities 5 and 7 are the most balanced.
+This is the refactoring of Figure~\ref{fig:extract}.
+
+\begin{table}[t]
+\caption{The worked example ($\tau = 10$). Top: the statements of \texttt{operand} (line numbers of Figure~\ref{fig:extract}, left) and their decision counts $c$. Bottom: entries of the dynamic programme for five selections. $d$: decision points that remain in \texttt{operand}. Triples: (excess complexity, extracted functions, $\sum \mathrm{CC}^2$). The last two columns give the objective after $h(d)$ is added for \texttt{operand} itself, and the complexities of the resulting functions.}
+\label{tab:dp}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lllr@{}}
+\toprule
+ & Lines & Statement & $c$ \\
+\midrule
+$s_1$ & 2 & \texttt{kind, value = self.token} & 0 \\
+$s_2$ & 3--5 & \texttt{if kind == "string": ...} & 1 \\
+$s_3$ & 6--7 & \texttt{if kind == "integer" or .. or ..: ...} & 3 \\
+$s_4$ & 8--17 & \texttt{if kind == "word" and .. and ..:} & 3 \\
+ & 10--17 & \quad code block nested in $s_4$ (six statements) & 3 \\
+$s_5$ & 18 & \texttt{return self.reference(star=star)} & 0 \\
+\midrule
+ & & $\mathrm{CC}(\texttt{operand}) = 1 + 10$ & 11 \\
+\bottomrule
+\end{tabular}
+
+\vspace{2mm}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Extracted fragment & $\mathrm{ov}$ & $d$ & $\mathrm{OPT}(4, d)$ & $d$ & $\mathrm{OPT}(1, d) + h(d)$ & CC \\
+\midrule
+none & -- & 6 & $(0, 0, 0)$ & 10 & $(1, 0, 121)$ & 11 \\
+lines 10--17 & 0 & 3 & $(0, 1, 16)$ & 7 & $(0, 1, 80)$ & 8, 4 \\
+$\langle s_4 \rangle$ & 1 & 1 & $(0, 1, 49)$ & 5 & $(0, 1, 85)$ & 6, 7 \\
+$\boldsymbol{\langle s_4, s_5 \rangle}$ & \textbf{0} & \textbf{0} & $\mathbf{(0, 1, 49)}$ & \textbf{4} & $\mathbf{(0, 1, 74)}$ & \textbf{5, 7} \\
+$\langle s_3, s_4, s_5 \rangle$ & 0 & & & 1 & $(0, 1, 104)$ & 2, 10 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Stage 1: two further transformations}
+\label{sec:other}
+
+After the Extract Function refactorings for complexity, \reval applies two further kinds of transformation that reduce the flagged lines.
+\reval repeats the three kinds in this order until no transformation applies.
+
+\paragraph{Extract Function for flagged lines.}
+A \emph{warning} is one match of one analyser rule.
+Some rules flag every line of a function although only a few of its statements contain the reported pattern.
+\reval extracts these statements: the analyser then reports the warning for the extracted function, and the remaining lines of the original function are no longer flagged.
+The transformation is applied only if it reduces the flagged lines and does not increase the excess complexity.
+Two requirements ensure that it does not hide what the analyser detects: after the transformation, every rule matches at least as often as before, and the extracted function contains the warning.
+A warning is therefore never removed; it is confined to the statements that cause it.
+
+\paragraph{Local syntax transformations.}
+Six transformations replace a code pattern that an analyser rule reports by the pattern that the rule recommends:
+(1) an \texttt{if}/\texttt{elif} chain that compares one variable with constants becomes a \texttt{match} statement;
+(2) an \texttt{elif} whose preceding branches all end in \texttt{return}, \texttt{raise}, \texttt{break} or \texttt{continue} becomes an \texttt{if};
+(3) an \texttt{if} that contains only another \texttt{if}, both without \texttt{else}, becomes one \texttt{if} with a conjunction;
+(4) a conditional expression with the test \texttt{is None} is replaced by the equivalent expression with the negated test and exchanged operands;
+(5) an \texttt{if} that only assigns a default value to a variable that is \texttt{None} becomes one conditional assignment;
+(6) a \texttt{return None} at the end of a function is removed.
+A transformation is applied only if it reduces the flagged lines, does not increase the excess complexity, and produces code that is valid for the Python version of the code base.
+
+\subsection{Stage 2: the validator}
+\label{sec:validator}
+
+Extract Function implementations are error-prone: in a study of bugs in the refactoring engines of widely used development environments, Extract refactorings accounted for the largest share~\cite{wang2024enginebugs}.
+\reval therefore separates the proposal of a transformation from its acceptance, following the principle of translation validation~\cite{pnueli1998translation}: an independent checker examines each applied transformation.
+The \emph{validator} receives the source code before and after one transformation and either accepts or rejects the transformation.
+It executes no code, makes no model call, and shares no implementation with the component that proposed the transformation.
+The validator rejects every transformation for which it cannot establish behaviour preservation, and a rejected transformation is discarded.
+For an Extract Function refactoring, the validator checks four conditions.
+
+\begin{description}
+\item[C1 (single change).] Inlining the extracted function at its single call site produces exactly the original AST. The two versions therefore differ only in whether the fragment is executed in place or in a call.
+\item[C2 (complete interface).] Every variable that the fragment may read before assigning it is a parameter and is assigned on every path to the call site. Every variable that the fragment assigns and that the remaining function may read is returned. The validator computes both sets itself from the symbol tables and the bytecode produced by the Python compiler; it does not use the sets claimed by the proposing component. A variable that a nested function shares with the fragment must not be assigned in the fragment.
+\item[C3 (no effect at definition).] The extracted function is a module-level function without decorators and without computed default values. It is defined before its caller, and its name does not occur anywhere else in the code base.
+\item[C4 (unobservable call).] The extracted function adds one frame to the call stack. The validator rejects every transformation of a code base that can observe its stack frames, its code objects or its own source code, or that installs a tracing or profiling function. It detects such code bases by scanning every file for the language interfaces that provide this access.
+\end{description}
+\noindent
+For a local syntax transformation, the validator applies the inverse transformation to the new code and requires that the result is the original AST; it also checks, on the original code, the condition under which the two notations are equivalent (for example, that the variable tested by an \texttt{if} chain is a plain local variable, because a \texttt{match} statement evaluates it once).
+
+In the running example, C1 holds because inlining \texttt{\_Parser\_operand\_1} at its call site gives the original method.
+C2 holds because the five inputs are either parameters of \texttt{operand} or assigned by its first statement (line 2), and no variable assigned in the fragment is read later.
+C3 holds because the extracted function is defined at module level, before the class, under a name that occurs nowhere else.
+C4 holds because no file of the snapshot uses an interface that exposes stack frames.
+
+\paragraph{Assumptions.}
+The four conditions establish behaviour preservation under four assumptions about the software and the Python implementation.
+\begin{description}
+\item[A1 (language implementation).] The symbol tables and the bytecode of the Python compiler are correct, and a call of a module-level function passes its arguments by reference to a new stack frame.
+\item[A2 (observation).] The software observes its own execution only through the interfaces scanned in C4, and files that are not transformed, such as tests, use the code only by calling it. Behaviour is compared without the line numbers and function names in stack traces and log records, and without the time at which an unreferenced object is released.
+\item[A3 (stack depth).] The software stays below the recursion limit of the interpreter when each call of an extracted function adds one stack frame.
+\item[A4 (namespace).] The software does not depend on the set of private names that a module defines.
+\end{description}
+
+\subsection{Stage 3: regression test check and commit rule}
+\label{sec:commit}
+
+Let $P^{*}_t$ be the snapshot after all accepted transformations.
+\reval sets
+\begin{equation}
+\label{eq:commit}
+P'_t =
+\begin{cases}
+P^{*}_t & \text{if } \mathrm{Cost}(P^{*}_t) < \mathrm{Cost}(P_t)\ \wedge\ \mathrm{tests}(P^{*}_t) = \mathrm{tests}(P_t),\\
+P_t & \text{otherwise,}
+\end{cases}
+\end{equation}
+where $\mathrm{tests}(P)$ is the result of every test in the workspace when executed on $P$, and $<$ is the lexicographic order of Section~\ref{sec:cost}.
+The \emph{workspace test suite} consists of the tests that the agent wrote or that the repository contains.
+\reval executes this test suite on both versions as a regression test and requires the same result for every test.
+\reval has no access to the hidden tests.
+The regression test check is a second, independent safeguard: the validator has already accepted every transformation.
+
+\subsection{Properties}
+\label{sec:properties}
+
+\paragraph{Termination, idempotence and determinism.}
+Every applied transformation decreases the cost function, and a triple of non-negative integers cannot decrease infinitely often in lexicographic order, so the procedure terminates.
+Applying \reval to its own output does not change the code.
+\reval uses no model and no sampling: the same snapshot always produces the same output.
+
+\paragraph{Behaviour preservation.}
+Under A1--A4, if the validator accepts every transformation between $P_t$ and $P^{*}_t$, the two versions produce the same output, exit status and files for every input, including inputs for which they fail.
+The argument composes the four conditions.
+C1 reduces the difference to one fragment that is executed in place or in a call.
+C2 ensures the same variable values at the entry and at the exit of the fragment, which is the condition under which two code segments are interchangeable in their context~\cite{jakobs2021peqcheck}.
+C3 ensures that the definition of the extracted function has no effect, and C4 with A2 ensures that the additional stack frame cannot be observed.
+
+\paragraph{Bounded number of extracted functions.}
+An Extract Function refactoring for complexity is applied only if it removes at least one unit of excess complexity.
+The number of functions that these refactorings create in one application of \reval is therefore at most $\mathrm{Excess}(P_t) - \mathrm{Excess}(P'_t)$.
+
+\paragraph{Independence from the session.}
+\reval reads only the snapshot. It needs no information about the model, the prompt or the context of the session, so it can be applied after any agent and after any existing solution, and it consumes no tokens.
+
+\paragraph{Application after every session.}
+Assume that a function $f$ has $\mathrm{CC}(f) \le \tau$ at the end of a checkpoint and that the next session adds $a$ decision points to it.
+The function then contributes $[a - (\tau - \mathrm{CC}(f))]_+$ to the excess complexity: the margin $\tau - \mathrm{CC}(f)$ absorbs part of the added decision points.
+A function that remains above the threshold has no margin, and every decision point added to it later is excess complexity.
+Applying \reval after each session restores this margin before the next session extends the code.

@@ -1,0 +1,78 @@
+\PassOptionsToPackage{table}{xcolor}
+\documentclass[sigplan,10pt,nonacm]{acmart}
+\AtBeginDocument{%
+  \providecommand\BibTeX{{%
+    Bib\TeX}}}
+
+\usepackage{algorithmicx}
+\usepackage{algorithm}
+\usepackage[noend]{algpseudocode}
+\usepackage{xspace}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{fvextra}
+\definecolor{dpcolor}{HTML}{C0392B}
+\definecolor{fragbg}{HTML}{DCE9F7}
+\definecolor{okcolor}{HTML}{1E8449}
+\newcommand{\dpt}[1]{\textcolor{dpcolor}{\textbf{#1}}}
+\usepackage[table]{xcolor}
+\usepackage{amsmath}
+\usepackage{adjustbox}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds,calc,shapes.geometric}
+\definecolor{bestbg}{HTML}{D9EAD3}
+\newcommand{\best}[1]{\cellcolor{bestbg}\textbf{#1}}
+\setlength{\emergencystretch}{2em}
+
+% \tbd{<unit>|<arm>|<metric>} marks a number the dev runs have not produced yet; the argument names the quantity.
+\DeclareRobustCommand{\tbd}[1]{\mbox{\textcolor{red}{TBD}}}
+
+% Method, arms, harnesses, benchmarks, model.
+\newcommand{\arm}[1]{\textsc{#1}}
+\newcommand{\reval}{ReVal\xspace}
+\newcommand{\js}{\arm{just\_solve}\xspace}
+\newcommand{\as}{\arm{anti\_slop}\xspace}
+\newcommand{\mitl}{\arm{mitl\_c}\xspace}
+\newcommand{\mc}{\arm{monitor\_cleanup}\xspace}
+\newcommand{\codexh}{Codex CLI\xspace}
+\newcommand{\minih}{mini-swe-agent\xspace}
+\newcommand{\scb}{SlopCodeBench\xspace}
+\newcommand{\czero}{Commit0\xspace}
+\newcommand{\swevo}{SWE-EVO\xspace}
+\newcommand{\pimodel}{gpt-6.2-sol\xspace}
+
+\input{numbers}
+
+\begin{document}
+
+\title{ReVal: Validated Refactoring of Agent-Written Code}
+
+\begin{abstract}
+Coding agents that extend their own code over many sessions accumulate \emph{code slop}: complexity concentrated in a few large functions, and redundant code.
+Existing solutions ask the model to write cleaner code; they consume additional tokens and do not verify that the program still behaves the same.
+This paper presents \reval (Refactor, then Validate), a harness-adjacent component that refactors the code between sessions without a model call.
+\reval selects Extract Function refactorings by dynamic programming and keeps a refactoring only if a static analysis establishes, under stated assumptions, that it preserves behaviour.
+On \scb, \reval reduces the erosion of the unmodified agent by \ERedPct\% and its verbosity by \VRedPct\%, and it changes the result of no hidden test, apart from tests whose result is nondeterministic.
+Compared with Metrics-in-the-Loop, the most recent solution, \reval has a higher test pass rate (\PassReval\% against \PassMI\%); it consumes no tokens itself, and applied to the snapshots of the unmodified agent it reduces erosion from \PairEbJS{} to \PairExJS{} with \TokJsVsMI\% fewer tokens.
+Applied to the \PairRows{} snapshots of the four baselines, \reval never increased erosion or verbosity; Metrics-in-the-Loop with \reval gives the least code slop, with a higher test pass rate and fewer tokens than Metrics-in-the-Loop alone.
+On \czero, \reval brings the code of every baseline to the erosion that Metrics-in-the-Loop reaches (\CzeroERevalMI{} to \CzeroERevalAS{}), without tokens and with identical unit-test results.
+On \swevo, the static analysis refuses almost all refactorings and the code remains unchanged.
+The source code is available at \url{https://github.com/indrajeetadityaroy9/refactor_validate}.
+\end{abstract}
+
+\keywords{coding agents, code slop, code quality, technical debt, refactoring, Extract Function, behaviour preservation}
+
+\maketitle
+
+\input{sections/1-introduction}
+\input{sections/2-benchmarks}
+\input{sections/4-method}
+\input{sections/5-setup}
+\input{sections/6-results}
+\input{sections/8-threats}
+\input{sections/7-related}
+\input{sections/9-conclusion}
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{refs}
+
+\end{document}

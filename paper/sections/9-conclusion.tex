@@ -1,0 +1,12 @@
+\section{Conclusion}\label{sec:9-conclusion}
+
+Existing solutions against code slop depend on the model to write cleaner code during the session.
+\reval instead refactors the code between sessions: it selects Extract Function refactorings by dynamic programming, applies a transformation only if a static validator accepts it, and commits the result only if the workspace test suite produces identical results.
+It makes no model call and can be combined with any existing solution.
+
+On \scb, \reval reduced the erosion of the unmodified agent by \ERedPct\% and its verbosity by \VRedPct\%, with a median of \AddedMed{} seconds of local computation per session and without a change in the results of the hidden tests that is attributable to it.
+It reduced the code slop of every existing solution to which it was added, and combined with complexity feedback it produced the code with the least slop.
+On \czero, it reduced the erosion of the unmodified agent's libraries from \CzeroEJS{} to \CzeroERevalJS{} with identical unit-test results.
+On \swevo, the validator refused almost all transformations, and the code remained unchanged.
+
+Future work will extend the validator to further kinds of fragments and to languages other than Python, and will study whether code that is kept below the complexity threshold after every session also improves the code that the agent writes in later sessions.

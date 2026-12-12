@@ -1,0 +1,183 @@
+\section{Results}
+\label{sec:6-results}
+\label{sec:results}
+
+% Every number in this section is a macro of numbers.tex, generated from the run records of the frozen commit.
+
+Table~\ref{tab:scb-traj} reports the \scb trajectories, Table~\ref{tab:paired} the paired analysis, and Table~\ref{tab:lib} the two single-session benchmarks.
+
+\begin{table}[t]
+\caption{\scb trajectories on the \TrajN{} checkpoints (\TrajProblems{} problems) that all seven configurations completed. Erosion, verbosity and test pass rate are means over checkpoints. Tokens and session time are means per checkpoint. \emph{Added}: time that \reval adds after a session (median). Lower values are better except for the test pass rate. \js is the agent without any solution; \reval{}+M is \reval applied after every session of M. Best value per column among the six other configurations in bold.}
+\label{tab:scb-traj}
+\footnotesize\setlength{\tabcolsep}{2.3pt}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+ & & & & \multicolumn{2}{c}{Time (s)} & Test \\
+\cmidrule(lr){5-6}
+Configuration & Erosion & Verbosity & Tokens & session & added & pass (\%) \\
+\midrule
+\js & \EJS & \VJS & \TokJS & \SecJS & -- & \PassJS \\
+\midrule
+\as & \EAS & \VAS & \TokAS & \SecAS & -- & \PassAS \\
+\mitl & \EMI & \VMI & \TokMI & \SecMI & -- & \PassMI \\
+\mc & \EMC & \VMC & \TokMC & \SecMC & -- & \PassMC \\
+\midrule
+\reval & \EReval & \VReval & \TokReval & \SecReval & \AddedMed & \PassReval \\
+\reval{}+\as & \ERevalAS & \VRevalAS & \textbf{\TokRevalAS} & \SecRevalAS & \AddedMedRevalAS & \PassRevalAS \\
+\reval{}+\mitl & \textbf{\ERevalMI} & \textbf{\VRevalMI} & \TokRevalMI & \SecRevalMI & \AddedMedRevalMI & \textbf{\PassRevalMI} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\caption{Paired analysis on \scb: \reval applied once to each snapshot that a baseline recorded (\PairRows{} snapshots). \emph{Before}/\emph{after}: mean over the snapshots before and after \reval. \emph{Tests differ}: snapshots for which at least one hidden test has a different result after \reval.}
+\label{tab:paired}
+\footnotesize\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+ & & \multicolumn{2}{c}{Erosion} & \multicolumn{2}{c}{Verbosity} & Tests \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}
+Snapshots of & $n$ & before & after & before & after & differ \\
+\midrule
+\js & \PairNJS & \PairEbJS & \PairExJS & \PairVbJS & \PairVxJS & \PairDiffJS \\
+\as & \PairNAS & \PairEbAS & \PairExAS & \PairVbAS & \PairVxAS & \PairDiffAS \\
+\mitl & \PairNMI & \PairEbMI & \PairExMI & \PairVbMI & \PairVxMI & \PairDiffMI \\
+\mc & \PairNMC & \PairEbMC & \PairExMC & \PairVbMC & \PairVxMC & \PairDiffMC \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table*}[t]
+\caption{\czero (16 libraries) and \swevo (41 instances): each baseline M and \reval applied to the snapshot of M. Values are means over tasks. \emph{Correct}: share of unit tests passed on \czero (\%) and Fix Rate on \swevo. \reval consumes no tokens, so the token consumption of \reval{}+M is that of M.}
+\label{tab:lib}
+\small
+\begin{tabular}{@{}l rrrr rrrr@{}}
+\toprule
+ & \multicolumn{4}{c}{\czero} & \multicolumn{4}{c}{\swevo} \\
+\cmidrule(lr){2-5}\cmidrule(l){6-9}
+Configuration & Erosion & Verbosity & Correct & Tokens & Erosion & Verbosity & Correct & Tokens \\
+\midrule
+\js & \CzeroEJS & \CzeroVJS & \CzeroCorrectJS & \CzeroTokJS & \SwevoEJS & \SwevoVJS & \SwevoCorrectJS & \SwevoTokJS \\
+\reval & \CzeroERevalJS & \CzeroVRevalJS & \CzeroCorrectRevalJS & & \SwevoERevalJS & \SwevoVRevalJS & \SwevoCorrectRevalJS & \\
+\addlinespace
+\as & \CzeroEAS & \CzeroVAS & \CzeroCorrectAS & \CzeroTokAS & \SwevoEAS & \SwevoVAS & \SwevoCorrectAS & \SwevoTokAS \\
+\reval{}+\as & \CzeroERevalAS & \CzeroVRevalAS & \CzeroCorrectRevalAS & & \SwevoERevalAS & \SwevoVRevalAS & \SwevoCorrectRevalAS & \\
+\addlinespace
+\mitl & \CzeroEMI & \CzeroVMI & \CzeroCorrectMI & \CzeroTokMI & \SwevoEMI & \SwevoVMI & \SwevoCorrectMI & \SwevoTokMI \\
+\reval{}+\mitl & \CzeroERevalMI & \CzeroVRevalMI & \CzeroCorrectRevalMI & & \SwevoERevalMI & \SwevoVRevalMI & \SwevoCorrectRevalMI & \\
+\addlinespace
+\mc & \CzeroEMC & \CzeroVMC & \CzeroCorrectMC & \CzeroTokMC & \SwevoEMC & \SwevoVMC & \SwevoCorrectMC & \SwevoTokMC \\
+\reval{}+\mc & \CzeroERevalMC & \CzeroVRevalMC & \CzeroCorrectRevalMC & & \SwevoERevalMC & \SwevoVRevalMC & \SwevoCorrectRevalMC & \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{RQ1: Code slop}
+\label{sec:results-slop}
+
+\paragraph{\reval removes most of the code slop of the unmodified agent.}
+On the \scb trajectories (Table~\ref{tab:scb-traj}), \reval reduces erosion from \EJS{} to \EReval{}, a reduction of \ERedPct\%, and verbosity from \VJS{} to \VReval{}, a reduction of \VRedPct\%.
+Over the \TrajN{} checkpoints, the sessions produced \ExcessBefore{} decision points above the threshold, and \ExcessAfter{} remained after \reval.
+
+\paragraph{\reval reduces code slop more than the prompt and the monitor.}
+The anti-slop prompt reduces erosion by \ERedAS\% and verbosity by \VRedAS\%.
+With monitor-triggered cleanup, erosion is \EMC{} and verbosity \VMC{}, close to the values of the unmodified agent.
+\reval is lower than both on both metrics.
+Complexity feedback reaches the lowest values (\EMI{} and \VMI{}); \reval is within \EGapMI{} of it on erosion and within \VGapMI{} on verbosity, with less added time (RQ3) and a higher test pass rate (RQ4).
+
+\paragraph{\reval refuses to transform code when behaviour preservation cannot be established.}
+On \TrajKept{} of the \TrajN{} checkpoints, all of one problem, \reval applied no transformation.
+The program that the agent wrote for this problem reads the source code of its own functions (\texttt{inspect.getsource}) and copies it into the code it generates, so any refactoring of these functions would change its output.
+Condition C4 of the validator detects this, and \reval keeps the session's code.
+On the \TrajCommitted{} checkpoints on which \reval applied transformations, the erosion after \reval is \ERevalApplied{} and the verbosity \VRevalApplied{}.
+
+\paragraph{\reval improves the code of every baseline.}
+The paired analysis (Table~\ref{tab:paired}) applies \reval to the exact code that each baseline produced.
+\reval reduced erosion on \PairImprovedE{} of the \PairWithE{} snapshots that had any erosion and reduced verbosity on \PairImprovedV{} of the \PairRows{} snapshots; the number of snapshots on which it increased either metric is \PairWorse{}.
+After \reval, the erosion of the anti-slop prompt's code falls from \PairEbAS{} to \PairExAS{}, and that of the monitor's code from \PairEbMC{} to \PairExMC{}.
+The code produced with complexity feedback has almost no erosion, and \reval still reduces its verbosity by \PairVRedMI\% (from \PairVbMI{} to \PairVxMI{}).
+\reval applied after complexity feedback is therefore the configuration with the least code slop of all.
+
+The trajectories of the two combinations confirm this (Table~\ref{tab:scb-traj}).
+Complexity feedback with \reval after every session has erosion \ERevalMI{} and verbosity \VRevalMI{}, the lowest values of all seven configurations, a higher test pass rate than complexity feedback alone (\PassRevalMI\% against \PassMI\%), and fewer tokens (\TokRevalMI{} against \TokMI{}).
+The anti-slop prompt with \reval has erosion \ERevalAS{} and verbosity \VRevalAS{} with fewer tokens than the prompt alone (\TokRevalAS{} against \TokAS{}); its test pass rate is \PassRevalAS\%, below the \PassAS\% of the prompt alone.
+\reval is complementary to the existing solutions: it can be added to any of them, and it reduces the code slop of each one.
+
+\paragraph{\reval reduces code slop on library code.}
+On \czero (Table~\ref{tab:lib}), \reval reduces the erosion of the unmodified agent's libraries from \CzeroEJS{} to \CzeroERevalJS{}, that of the anti-slop prompt's from \CzeroEAS{} to \CzeroERevalAS{}, and that of the monitor's from \CzeroEMC{} to \CzeroERevalMC{}.
+With \reval, the libraries of all four baselines reach nearly the same erosion (\CzeroERevalMI{} to \CzeroERevalAS{}), the level that complexity feedback reaches with its additional tokens.
+\reval also reduces the verbosity of every baseline; each \reval{}+M configuration has lower verbosity (\CzeroVRevalMI{} to \CzeroVRevalAS{}) than every baseline (\CzeroVMI{} to \CzeroVMC{}).
+
+\paragraph{\swevo}
+On \swevo, \reval applied transformations on 1 of the 41 instances.
+On the other 40, condition C4 of the validator refused every transformation, because the validator applies C4 to the whole repository and recognises introspection interfaces by name. In 31 instances the repository contains code that inspects the call stack or profiles execution (for example a daemon and debugging utilities); in 9 instances it only contains a name that coincides with such an interface.
+\reval therefore left the code unchanged, and erosion, verbosity and Fix Rate are the same with and without \reval (Table~\ref{tab:lib}).
+The result shows the conservative design of \reval: where behaviour preservation cannot be established, it changes nothing.
+
+\subsection{RQ2: Token consumption}
+\label{sec:results-tokens}
+
+\reval makes no model call and consumes no tokens itself, so in the paired analysis the token consumption of \reval{}+M is exactly that of M.
+Applied to the snapshots of the unmodified agent, \reval reduces erosion from \PairEbJS{} to \PairExJS{} and verbosity from \PairVbJS{} to \PairVxJS{} at the token consumption of the unmodified agent (\TokJS{} per checkpoint).
+The existing solutions pay for their effect in tokens: the anti-slop prompt consumes \TokOverAS\% more than the unmodified agent, complexity feedback \TokOverMI\% more, and monitor-triggered cleanup \TokOverMC\% more.
+\reval applied to the code of the unmodified agent therefore consumes \TokJsVsMI\% fewer tokens than complexity feedback.
+
+In the trajectories, each session starts from the refactored code of the previous checkpoint.
+These sessions consumed \TokReval{} tokens per checkpoint: \TokOverReval\% more than the sessions of the unmodified agent (anti-slop prompt: \TokOverAS\% more; complexity feedback: \TokOverMI\% more) and \TokRevalVsMC\% fewer than monitor-triggered cleanup.
+In the two combined trajectories the opposite holds: the sessions consumed fewer tokens than those of the same baseline without \reval (\TokRevalAS{} against \TokAS{}, and \TokRevalMI{} against \TokMI{}).
+The trajectories therefore give no evidence that refactored code makes later sessions more expensive; with one run per configuration, differences of this size cannot be separated from the variation between runs (Section~\ref{sec:limits}).
+
+\subsection{RQ3: Time overhead}
+\label{sec:results-time}
+
+The refactoring of \reval takes a median of \HostMed{}\,s per checkpoint, and the two executions of the workspace test suite take a median of \AuditMed{}\,s.
+In total, the execution of \reval adds a mean of \AddedMean{}\,s to a checkpoint (median \AddedMed{}\,s), compared with a session time of \SecJS{}\,s for the unmodified agent.
+The existing solutions lengthen the session itself, by a mean of \SecOverAS{}\,s with the anti-slop prompt, \SecOverMI{}\,s with complexity feedback, and \SecOverMC{}\,s with monitor-triggered cleanup.
+The execution time of \reval itself is smaller than each of these overheads, and it does not depend on the model or on the load of the model provider, because the dynamic programme and the validator run locally on the source code.
+
+In the trajectories, the sessions that started from refactored code were \SecOverReval{}\,s longer than the sessions of the unmodified agent (\SecReval{}\,s against \SecJS{}\,s).
+Together with the execution of \reval, a checkpoint then takes \SecTotalOverReval{}\,s longer than with the unmodified agent: more than with the anti-slop prompt and less than with complexity feedback and with monitor-triggered cleanup.
+As for the tokens, one run per configuration does not separate this difference between sessions from the variation between runs (Section~\ref{sec:limits}).
+
+\subsection{RQ4: Functional correctness}
+\label{sec:results-correctness}
+
+\paragraph{\reval does not change test results.}
+In the paired analysis, the hidden tests gave the same results before and after \reval on all but \PairHiddenDiffer{} of the \PairRows{} snapshots.
+In \PairDiffRacy{} of these, the only differing test is one test of one problem whose result depends on the order in which concurrent requests reach the mock server of the test; this test changed from passing to failing on \PairDiffRacyLoss{} snapshot and from failing to passing on \PairDiffRacyGain{}. Executed six more times on each of three of these snapshots, it failed in 1 of 18 executions on the code before \reval and in 2 of 18 on the code after it.
+On the remaining \PairDiffOther{} snapshots, one hidden test each failed before \reval and passed after it; executed again on both versions (four and three times), each of them passed every time.
+No difference is therefore attributable to \reval.
+In the trajectories, the hidden tests gave the same results on \TrajSameHidden{} of the \TrajN{} checkpoints.
+The \TrajDiffHidden{} remaining checkpoints differ in the same order-dependent test; executed six more times on the code before and after \reval, it passed every time on both versions.
+In the two combined trajectories, the results are the same on 52 and 53 of the \TrajN{} checkpoints; the differing checkpoints involve the same order-dependent test and one further test, which passed four of four times on both versions when executed again.
+On \czero, the official unit tests gave identical results, test by test, for the snapshot of every baseline and the output of \reval (64 of 64 cases), and on \swevo the official evaluation gave identical results in all 164 cases.
+
+\paragraph{The regression test check is an effective second safeguard.}
+In one of the 64 \czero cases (the library \texttt{minitorch} after the anti-slop prompt), the validator accepted an extraction from a function that the library later compiles with a just-in-time compiler; compiled code cannot call the extracted function.
+The regression test check detected the difference (4 of 230 workspace tests failed after the transformation), and \reval kept the session's code, as the commit rule requires.
+The just-in-time compiler reads the code of the function, which is an observation that assumption A2 excludes; no other case of this kind occurred on the three benchmarks.
+
+\paragraph{\reval keeps the test pass rate at the level of the best existing solution.}
+The trajectories of \reval pass \PassReval\% of the hidden tests (Table~\ref{tab:scb-traj}).
+The existing solutions pass \PassAS\% with the anti-slop prompt, \PassMI\% with complexity feedback and \PassMC\% with monitor-triggered cleanup.
+Compared with the unmodified agent (\PassJS\%), the test pass rate is \PassDropMI\% lower with complexity feedback and \PassDropReval\% lower with \reval.
+The existing solutions ask the model to change working code during the session; \reval changes the code only through transformations that a static check has accepted.
+
+\subsection{Validator test results}
+\label{sec:results-validator}
+
+\paragraph{Seeded faulty transformations.}
+On snapshots recorded during development, \reval applied 232 Extract Function refactorings for complexity; from these and from the other transformations, 5{,}809 faulty variants were generated.
+The validator rejected all 5{,}809.
+
+\paragraph{Generated programs.}
+2{,}318 generated programs with 10{,}956 extracted fragments were executed before and after \reval; no program showed a difference in behaviour.
+
+\paragraph{Adversarial test programs.}
+769 adversarial programs were executed before and after \reval.
+With the final validator, 634 behave identically, the validator rejects every transformation of 105, 30 differ only in ways that assumptions A2--A4 exclude, and no program differs otherwise.
+During development, the programs exposed 11 faults of the validator; 10 were corrected, and one is covered by assumption A4.
+Four of the corrections, all to condition C4, were made after the benchmark runs. They only add rejections, none of the 3{,}136 recorded snapshot files contains the affected code patterns, and a replay of all 295 applications of \reval recorded on \scb at that time with the corrected validator produced identical code.
+
+\paragraph{Determinism.}
+On 30 snapshots, the output of \reval was byte-identical under three different hash seeds of the Python interpreter.

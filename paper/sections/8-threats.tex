@@ -1,0 +1,31 @@
+\section{Limitations and Threats to Validity}\label{sec:8-threats}
+\label{sec:limits}
+
+\paragraph{Scope of the approach.}
+\reval restructures code: it changes where logic is located and how it is written, and it does not remove logic.
+A function remains above the threshold when none of its fragments satisfies the validator, for example when a nested function modifies the variables of its statements, or when the code reads its own source text.
+In these cases \reval leaves the code unchanged.
+Condition C4 is applied to the whole code base and matches interfaces by name, so one file with introspection code, or with a name that coincides with an introspection interface, prevents all transformations; this is why \reval changed only 1 of 41 \swevo instances. Restricting C4 to the code that can observe a transformed function is future work.
+
+\paragraph{Behaviour preservation.}
+Behaviour preservation holds under assumptions A1--A4 (Section~\ref{sec:validator}) and is not a proof with respect to a formal semantics, which Python does not have.
+The validator recognises introspection interfaces by name; code that receives such an interface as a value, and a third-party library that reads the code of a function (for example a just-in-time compiler), are covered by assumption A2 only. One such case occurred in the evaluation and was caught by the regression test check (Section~\ref{sec:results-correctness}).
+Three safeguards address these points: the validator was tested with seeded faults, generated programs and adversarial programs (Section~\ref{sec:results-validator}); the regression test check compares the workspace test suite on both versions; and in the evaluation no difference in the results of the hidden tests was attributable to \reval (Section~\ref{sec:results-correctness}).
+On \PairNoTests{} of the \PairChanged{} snapshots that \reval changed in the paired analysis, the workspace contained no tests, so the regression test check had nothing to execute; for these snapshots the hidden tests are the evidence.
+
+\paragraph{Construct validity.}
+The cost function of \reval is defined with the same static analyser that computes the reported metrics.
+Two design decisions limit the risk of optimising the metric instead of the code: the cost function uses absolute counts, which added code cannot decrease, and an Extract Function refactoring may not remove an analyser warning.
+On \czero the scoring tests are visible to the agent, and on \swevo most of the scored code was written by human developers, so changes of both metrics are small there.
+
+\paragraph{Internal validity.}
+Each configuration was run once, so differences between trajectories include the non-determinism of the sessions; the paired analysis is not affected, because both versions of a pair originate from the same session.
+The set of transformations was selected with access to analyser output on the evaluated problems; \reval has no tuned parameter and no rule that refers to a problem.
+\mitl is a re-implementation from the paper's description, because its authors did not release an implementation.
+The model provider limited the request rate during the \czero and \swevo runs; seven \swevo instances are excluded for every configuration for this reason, and session times are reported without the logged waiting time.
+The \reval trajectories and the paired analysis ran while other runs used the same machine, so the session times of these trajectories and the reported execution times of \reval are upper bounds.
+These sessions also consumed more tokens than the sessions of the unmodified agent; whether refactored code changes the token consumption of later sessions requires repeated runs.
+
+\paragraph{External validity.}
+All sessions use one model and one harness, and the implementation of \reval supports Python.
+A model that produces less code slop leaves less for \reval to refactor.
