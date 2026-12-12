@@ -1,0 +1,21 @@
+{
+ "x": {
+  "prog.py": "\nimport sys, threading\n\n\ndef whoami():\n    f = sys._current_frames()[threading.get_ident()]\n    return f.f_back.f_code.co_name\n\n\ndef unit(n):\n    out = []\n    if n > 5:\n        out.append(\"big\")\n    elif n < 0:\n        out.append(\"neg\")\n    for i in range(n):\n        if i == 1:\n            out.append(whoami())\n        elif i > 3:\n            out.append(i)\n    return out\n\nif __name__ == \"__main__\":\n    print(unit)\n"
+ },
+ "y": {
+  "prog.py": "\nimport sys, threading\n\n\ndef whoami():\n    f = sys._current_frames()[threading.get_ident()]\n    return f.f_back.f_code.co_name\n\n\ndef _unit_3(i, out):\n    if i == 1:\n        out.append(whoami())\n    elif i > 3:\n        out.append(i)\n\n\ndef unit(n):\n    out = []\n    if n > 5:\n        out.append(\"big\")\n    elif n < 0:\n        out.append(\"neg\")\n    for i in range(n):\n        _unit_3(i, out)\n    return out\n\nif __name__ == \"__main__\":\n    print(unit)\n"
+ },
+ "move": {
+  "kind": "outline",
+  "path": "prog.py",
+  "unit": "unit",
+  "lines": [
+   17,
+   20
+  ],
+  "helper": "_unit_3",
+  "into": null,
+  "hosts": []
+ },
+ "ell": 2
+}

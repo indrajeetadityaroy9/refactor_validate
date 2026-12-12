@@ -1,0 +1,27 @@
+"""The interface a benchmark adapter implements for the pipeline (reval.core.pipeline.apply). Types only, no behaviour.
+
+A state describes one version of a workspace. It is a dict with these keys:
+  "run"      the directory of the snapshot
+  "files"    the Python files ReVal may change (relative path -> text)
+  "context"  the program's other Python files (path -> text); the validator reads them for the names they hold only
+             (assumption A2)
+  "frozen"   the functions of `files`, as (path, qualname), that the session did not create or change; no
+             transformation extracts from them or changes their text
+  "python"   the (major, minor) version of the interpreter that runs the program; every file a transformation emits
+             parses by that version's grammar
+"""
+
+from __future__ import annotations
+
+from typing import Protocol
+
+
+class Interface(Protocol):
+    def place(self, parent: dict, files: dict[str, str]) -> dict:
+        """parent's state with files written over it."""
+        ...
+
+    def audit(self, b: dict, x: dict) -> dict:
+        """The regression test check: the workspace's own tests run on the state before (b) and the state after (x),
+        as reval.core.regression.audit reports them: {"tests", "differ", "volatile", "secs", "wait"}."""
+        ...

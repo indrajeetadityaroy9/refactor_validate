@@ -1,0 +1,21 @@
+{
+ "x": {
+  "prog.py": "\ndef ticks(log, tag):\n    try:\n        yield 1\n        yield 2\n    finally:\n        log.append(\"closed \" + tag)\n\n\ndef f(mode, log):\n    if mode:\n        g = ticks(log, \"a\" if mode == 1 else \"b\")\n        first = next(g)\n        if first > 0:\n            log.append(\"pos\")\n        elif first < 0:\n            log.append(\"neg\")\n        else:\n            log.append(\"zero\")\n    log.append(\"end\")\n    return log\n\n\nif __name__ == \"__main__\":\n    print(f)\n"
+ },
+ "y": {
+  "prog.py": "\ndef ticks(log, tag):\n    try:\n        yield 1\n        yield 2\n    finally:\n        log.append(\"closed \" + tag)\n\n\ndef _f_1(log, mode):\n    g = ticks(log, \"a\" if mode == 1 else \"b\")\n    first = next(g)\n    if first > 0:\n        log.append(\"pos\")\n    elif first < 0:\n        log.append(\"neg\")\n    else:\n        log.append(\"zero\")\n\n\ndef f(mode, log):\n    if mode:\n        _f_1(log, mode)\n    log.append(\"end\")\n    return log\n\n\nif __name__ == \"__main__\":\n    print(f)\n"
+ },
+ "move": {
+  "kind": "outline",
+  "path": "prog.py",
+  "unit": "f",
+  "lines": [
+   12,
+   19
+  ],
+  "helper": "_f_1",
+  "into": null,
+  "hosts": []
+ },
+ "ell": 2
+}

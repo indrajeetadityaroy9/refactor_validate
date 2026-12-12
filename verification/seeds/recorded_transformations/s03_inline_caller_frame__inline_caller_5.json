@@ -1,0 +1,23 @@
+{
+ "x": {
+  "prog.py": "\nimport sys\n\n\ndef caller():\n    return str(sys._getframe(1).f_code.co_name)\n\n\ndef big(x):\n    if x > 0:\n        return caller()\n    elif x < 0:\n        return \"neg\"\n    return \"zero\"\n\n\nif __name__ == \"__main__\":\n    print(big)\n"
+ },
+ "y": {
+  "prog.py": "\nimport sys\n\n\n\n\ndef big(x):\n    if x > 0:\n        return (str(sys._getframe(1).f_code.co_name))\n    elif x < 0:\n        return \"neg\"\n    return \"zero\"\n\n\nif __name__ == \"__main__\":\n    print(big)\n"
+ },
+ "move": {
+  "kind": "inline",
+  "path": "prog.py",
+  "unit": "caller",
+  "lines": [
+   5,
+   6
+  ],
+  "helper": null,
+  "into": null,
+  "hosts": [
+   "big"
+  ]
+ },
+ "ell": 2
+}

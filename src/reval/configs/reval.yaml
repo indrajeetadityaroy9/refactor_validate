@@ -1,0 +1,55 @@
+# Configuration of the evaluation, read by reval.config (cfg, path) and by the scripts in src/reval/remote.
+#
+# root is the one directory on the evaluation host that holds everything the evaluation installs, caches and writes.
+# Every other path in this file is relative to it (reval.config.path), and the shell scripts read it from the line
+# below, so moving the evaluation means changing this one value. It may start with ~. Layout under root:
+#   bin/     uv                     scb/    SlopCodeBench, its problems and its environment
+#   ext/     harnesses, baselines' code and the library benchmarks        cache/  caches and locks
+#   runs/    one directory per run  out/    reports and tables            logs/   logs of the scripts
+root: ~/reval-eval
+
+# The study's host had 30 physical cores and 222 GiB of memory, with Docker; no GPU is used. The test containers of
+# every process share one host-wide pool of core slots (reval.benchmarks.containers.slot).
+# Not set here but read from their sources: mini-swe-agent's limits (SlopCodeBench's configs/agents/miniswe.yaml),
+# the address of the docker bridge (reval.config.bridge), the image of the test containers (SlopCodeBench's environment
+# loader) and the bound of a test (SlopCodeBench's per-test timeout of the checkpoint).
+
+scb:                              # SlopCodeBench: SprocketLab/slop-code-bench de70a479, problems 9cd9ca3a
+  root: scb                       # repo/, problems/ and venv312/ (uv sync --frozen)
+  environment: docker-python3.12-uv
+  prompt: just-solve              # the prompt template of every configuration but anti_slop
+  # the Python of every entry point of this package and of SlopCodeBench's checkpoint runs
+  python: scb/venv312/bin/python
+
+uv: bin/uv                        # installed by src/reval/remote/setup.sh
+# uv: the test containers' uv cache; slots: the core slots; locks: reval.config.once; litellm: reval.config.registry
+cache: cache
+# mini-swe-agent, lizard, the released monitor-cleanup code and its packages, Commit0, SWE-EVO
+ext: ext
+# in the checkout: SlopCodeBench's problems and their split
+split_file: data/splits/scbench.tsv
+# in the checkout: the test problems whose hidden test results were seen during development (the sensitivity set)
+inspected_file: data/splits/inspected_problems.tsv
+
+# The model endpoint: an OpenAI-compatible chat completions API, which the evaluation requires and does not provide.
+# Every session and every baseline's own model call goes to it, from processes on the host (no container reaches it).
+# For the evaluation to work as in the paper the endpoint must (1) accept tool calls and the reasoning_effort
+# parameter, (2) return the token usage of every response, with the cached input tokens
+# (usage.prompt_tokens, usage.prompt_tokens_details.cached_tokens, usage.completion_tokens): the token and cost
+# measures are computed from them, and (3) honour the prompt_cache_key parameter: the code sends one stable key per
+# trajectory, so that concurrent trajectories do not share or evict each other's cached prompts.
+endpoint:
+  base_url: https://api.openai.com/v1
+  model: gpt-6.2-sol              # the one model of every session and of every baseline's own calls
+  effort: medium                  # the reasoning effort of every model call
+  key_env: OPENAI_API_KEY         # the environment variable that holds the API key; no key is kept in a file
+  # $ per token: the provider's list price of the model (uncached input, cached input, output)
+  price: {uncached: 2.0e-6, cached: 1.0e-7, output: 1.0e-5}
+
+harnesses:                        # reval.harness.<name>, installed by `python -m reval.harness.base <name>`
+  mini:                           # mini-swe-agent, running on the host and acting in the sandbox (its venv: ext/mini)
+    # SlopCodeBench's lock has 1.14.2 (text-based actions, its own agent loop); 2.4.6 was the current release, with
+    # tool calling (its config/mini.yaml)
+    version: 2.4.6
+    # uv --exclude-newer for its dependencies: as resolved the day after its upload to PyPI
+    exclude_newer: "2026-07-24"

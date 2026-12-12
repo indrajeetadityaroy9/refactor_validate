@@ -1,0 +1,21 @@
+{
+ "x": {
+  "lib.py": "def _work_1(*a):\n    return \"lib\"\n\n\n__all__ = [\"_work\" + \"_1\"]\n",
+  "main.py": "def work(n):\n    if n > 1:\n        n -= 1\n    if n > 0:\n        n -= 1\n    return n\n\n\nfrom lib import *\n\nprint(work(3))\n"
+ },
+ "y": {
+  "lib.py": "def _work_1(*a):\n    return \"lib\"\n\n\n__all__ = [\"_work\" + \"_1\"]\n",
+  "main.py": "def _work_1(n):\n    if n > 0:\n        n -= 1\n    return n\n\n\ndef work(n):\n    if n > 1:\n        n -= 1\n    return _work_1(n)\n\n\nfrom lib import *\n\nprint(work(3))\n"
+ },
+ "move": {
+  "kind": "outline",
+  "path": "main.py",
+  "unit": "work",
+  "lines": [
+   4,
+   6
+  ],
+  "helper": "_work_1"
+ },
+ "ell": 2
+}

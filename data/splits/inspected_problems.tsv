@@ -1,0 +1,18 @@
+problem	seed	reason
+circuit_eval	0	hidden test results inspected while the method was designed
+code_search	0	hidden test results inspected while the method was designed
+file_merger	0	hidden test results inspected while the method was designed
+log_query	0	hidden test results inspected while the method was designed
+migrate_configs	0	hidden test results inspected while the method was designed
+mvvault	0	hidden test results inspected while the method was designed
+pwd_manager	0	hidden test results inspected while the method was designed
+textdrop	0	hidden test results inspected while the method was designed
+xjq	0	hidden test results inspected while the method was designed
+execution_server	0	hidden test results of checkpoint 1 seen in interim aggregates
+trajectory_api	0	hidden test results of checkpoint 1 seen in interim aggregates
+dag_execution	0	development problem: hidden test results inspected and iterated on
+dynamic_config_service_api	0	development problem: hidden test results inspected and iterated on
+eve_industry	0	development problem: hidden test results inspected and iterated on
+eve_jump_planner	0	development problem: hidden test results inspected and iterated on
+circuit_eval	1	evaluations of checkpoint 1 from a discarded earlier run exist
+code_search	1	evaluations of checkpoint 1 from a discarded earlier run exist

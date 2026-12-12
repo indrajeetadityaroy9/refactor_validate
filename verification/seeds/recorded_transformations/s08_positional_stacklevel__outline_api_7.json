@@ -1,0 +1,21 @@
+{
+ "x": {
+  "lib.py": "import warnings\n\n\ndef api(legacy):\n    if legacy > 1:\n        legacy -= 1\n    if legacy:\n        warnings.warn(\"legacy is deprecated\", DeprecationWarning, 2)\n    return legacy\n",
+  "main.py": "import lib\n\nprint(lib.api(1))\n"
+ },
+ "y": {
+  "lib.py": "import warnings\n\n\ndef _api_1(legacy):\n    if legacy:\n        warnings.warn(\"legacy is deprecated\", DeprecationWarning, 2)\n    return legacy\n\n\ndef api(legacy):\n    if legacy > 1:\n        legacy -= 1\n    return _api_1(legacy)\n",
+  "main.py": "import lib\n\nprint(lib.api(1))\n"
+ },
+ "move": {
+  "kind": "outline",
+  "path": "lib.py",
+  "unit": "api",
+  "lines": [
+   7,
+   9
+  ],
+  "helper": "_api_1"
+ },
+ "ell": 2
+}

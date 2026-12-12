@@ -1,0 +1,19 @@
+{
+ "x": {
+  "main.py": "import sys\n\nm = sys.monitoring\nN = [0]\n\n\ndef f(n):\n    if n > 1:\n        n -= 1\n    if n > 0:\n        n += 1\n    return n\n\n\nm.use_tool_id(3, \"p\")\nm.register_callback(3, m.events.PY_START, lambda code, off: N.__setitem__(0, N[0] + 1))\nm.set_events(3, m.events.PY_START)\nf(1)\nm.set_events(3, 0)\nprint(N[0])\n"
+ },
+ "y": {
+  "main.py": "import sys\n\nm = sys.monitoring\nN = [0]\n\n\ndef _f_1(n):\n    if n > 0:\n        n += 1\n    return n\n\n\ndef f(n):\n    if n > 1:\n        n -= 1\n    return _f_1(n)\n\n\nm.use_tool_id(3, \"p\")\nm.register_callback(3, m.events.PY_START, lambda code, off: N.__setitem__(0, N[0] + 1))\nm.set_events(3, m.events.PY_START)\nf(1)\nm.set_events(3, 0)\nprint(N[0])\n"
+ },
+ "move": {
+  "kind": "outline",
+  "path": "main.py",
+  "unit": "f",
+  "lines": [
+   10,
+   12
+  ],
+  "helper": "_f_1"
+ },
+ "ell": 2
+}

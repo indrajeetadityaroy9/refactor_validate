@@ -1,0 +1,19 @@
+{
+ "x": {
+  "main.py": "def _work_3(n, made):\n    if n:\n        made.append(None)\n\n\ndef work(xs):\n    made = []\n    for n in xs:\n        tag = n\n        if n > 2:\n            class K:\n                def get(self):\n                    return tag\n            made.append(K)\n        else:\n            _work_3(n, made)\n    return [k().get() for k in made if k]\n\n\nprint(work([1, 2, 3, 8]))\n"
+ },
+ "y": {
+  "main.py": "def _work_2(n, made):\n    tag = n\n    if n > 2:\n        class K:\n            def get(self):\n                return tag\n        made.append(K)\n    else:\n        _work_3(n, made)\n\n\ndef _work_3(n, made):\n    if n:\n        made.append(None)\n\n\ndef work(xs):\n    made = []\n    for n in xs:\n        _work_2(n, made)\n    return [k().get() for k in made if k]\n\n\nprint(work([1, 2, 3, 8]))\n"
+ },
+ "move": {
+  "kind": "outline",
+  "path": "main.py",
+  "unit": "work",
+  "lines": [
+   4,
+   11
+  ],
+  "helper": "_work_2"
+ },
+ "ell": 2
+}

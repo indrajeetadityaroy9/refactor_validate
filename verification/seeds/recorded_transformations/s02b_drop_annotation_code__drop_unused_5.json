@@ -1,0 +1,21 @@
+{
+ "x": {
+  "prog.py": "\nLOG = []\n\n\ndef unused(v: LOG.append(\"annotated\")):\n    if v > 0:\n        return v\n    elif v < 0:\n        return -v\n    elif v is None:\n        return None\n    return 0\n\n\ndef used(v):\n    return len(LOG) + v\n\nif __name__ == \"__main__\":\n    print(used)\n"
+ },
+ "y": {
+  "prog.py": "\nLOG = []\n\n\n\n\ndef used(v):\n    return len(LOG) + v\n\nif __name__ == \"__main__\":\n    print(used)\n"
+ },
+ "move": {
+  "kind": "drop",
+  "path": "prog.py",
+  "unit": "unused",
+  "lines": [
+   5,
+   12
+  ],
+  "helper": null,
+  "into": null,
+  "hosts": []
+ },
+ "ell": 2
+}

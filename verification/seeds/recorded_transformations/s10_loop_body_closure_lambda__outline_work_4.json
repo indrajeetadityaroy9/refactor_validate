@@ -1,0 +1,19 @@
+{
+ "x": {
+  "main.py": "def work(xs):\n    fs = []\n    for n in xs:\n        tag = n * 10\n        if tag > 20:\n            fs.append(lambda: tag)\n        elif tag:\n            fs.append(lambda: -tag)\n    return [f() for f in fs]\n\n\nprint(work([1, 2, 3, 4]))\n"
+ },
+ "y": {
+  "main.py": "def _work_2(n, fs):\n    tag = n * 10\n    if tag > 20:\n        fs.append(lambda: tag)\n    elif tag:\n        fs.append(lambda: -tag)\n\n\ndef work(xs):\n    fs = []\n    for n in xs:\n        _work_2(n, fs)\n    return [f() for f in fs]\n\n\nprint(work([1, 2, 3, 4]))\n"
+ },
+ "move": {
+  "kind": "outline",
+  "path": "main.py",
+  "unit": "work",
+  "lines": [
+   4,
+   8
+  ],
+  "helper": "_work_2"
+ },
+ "ell": 2
+}

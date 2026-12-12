@@ -1,0 +1,21 @@
+{
+ "x": {
+  "prog.py": "\nimport os, tempfile\n\n\ndef build(items, mode):\n    root = None\n    if items:\n        d = tempfile.TemporaryDirectory(prefix=\"a\" if mode == \"x\" else \"b\")\n        root = d.name\n        for it in items:\n            if it > 0:\n                open(os.path.join(root, f\"p{it}\"), \"w\").close()\n            elif it < 0:\n                open(os.path.join(root, f\"n{-it}\"), \"w\").close()\n    return sorted(os.listdir(root)) if root else []\n\n\nif __name__ == \"__main__\":\n    print(build)\n"
+ },
+ "y": {
+  "prog.py": "\nimport os, tempfile\n\n\ndef _build_1(mode, items):\n    d = tempfile.TemporaryDirectory(prefix=\"a\" if mode == \"x\" else \"b\")\n    root = d.name\n    for it in items:\n        if it > 0:\n            open(os.path.join(root, f\"p{it}\"), \"w\").close()\n        elif it < 0:\n            open(os.path.join(root, f\"n{-it}\"), \"w\").close()\n    return root\n\n\ndef build(items, mode):\n    root = None\n    if items:\n        root = _build_1(mode, items)\n    return sorted(os.listdir(root)) if root else []\n\n\nif __name__ == \"__main__\":\n    print(build)\n"
+ },
+ "move": {
+  "kind": "outline",
+  "path": "prog.py",
+  "unit": "build",
+  "lines": [
+   8,
+   14
+  ],
+  "helper": "_build_1",
+  "into": null,
+  "hosts": []
+ },
+ "ell": 2
+}

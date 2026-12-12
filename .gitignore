@@ -1,0 +1,53 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Editors and operating systems
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Run outputs: records, reports and logs of benchmark and verification runs
+runs/
+out/
+logs/
+*.log
+
+# Secrets: the gateway's upstream credentials and local key (src/reval/configs/reval.yaml, pi.auth, pi.upstream_key,
+# pi.env)
+openai_api_key
+pi_key
+auth.json
+*.pem
+*.key
+.env
+.env.*
+
+# Third-party papers, kept locally only
+literature/
+
+# LaTeX build products
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.fdb_latexmk
+paper/*.fls
+paper/*.log
+paper/*.nav
+paper/*.out
+paper/*.snm
+paper/*.synctex.gz
+paper/*.toc
+paper/*.pdf
+!paper/main.pdf

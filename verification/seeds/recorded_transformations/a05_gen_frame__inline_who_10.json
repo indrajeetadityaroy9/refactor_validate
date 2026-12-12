@@ -1,0 +1,23 @@
+{
+ "x": {
+  "prog.py": "\ndef _probe():\n    while True:\n        yield PROBE.gi_frame.f_back.f_back.f_code.co_name\n\n\nPROBE = _probe()\n\n\ndef who():\n    return next(PROBE)\n\n\ndef unit(a, b):\n    out = []\n    if a:\n        out.append(\"a\")\n    elif b:\n        out.append(\"b\")\n    for i in range(b):\n        if i % 2:\n            out.append(who())\n        elif i > 2:\n            out.append(\"big\")\n        else:\n            out.append(i)\n    return out\n\nif __name__ == \"__main__\":\n    print(unit)\n"
+ },
+ "y": {
+  "prog.py": "\ndef _probe():\n    while True:\n        yield PROBE.gi_frame.f_back.f_back.f_code.co_name\n\n\nPROBE = _probe()\n\n\n\n\ndef unit(a, b):\n    out = []\n    if a:\n        out.append(\"a\")\n    elif b:\n        out.append(\"b\")\n    for i in range(b):\n        if i % 2:\n            out.append((next(PROBE)))\n        elif i > 2:\n            out.append(\"big\")\n        else:\n            out.append(i)\n    return out\n\nif __name__ == \"__main__\":\n    print(unit)\n"
+ },
+ "move": {
+  "kind": "inline",
+  "path": "prog.py",
+  "unit": "who",
+  "lines": [
+   10,
+   11
+  ],
+  "helper": null,
+  "into": null,
+  "hosts": [
+   "unit"
+  ]
+ },
+ "ell": 2
+}

@@ -1,0 +1,21 @@
+{
+ "x": {
+  "prog.py": "\ndef report(path, rows, mode):\n    if mode != \"skip\":\n        f = open(path, \"a\" if mode == \"app\" else \"w\")\n        for r in rows:\n            if r > 0:\n                f.write(f\"A{r}\\n\")\n            elif r < 0:\n                f.write(f\"neg{r}\\n\")\n            else:\n                f.write(\"zero\\n\")\n    with open(path) as g:\n        seen = g.read()\n    return seen\n\n\nif __name__ == \"__main__\":\n    print(report)\n"
+ },
+ "y": {
+  "prog.py": "\ndef _report_1(path, mode, rows):\n    f = open(path, \"a\" if mode == \"app\" else \"w\")\n    for r in rows:\n        if r > 0:\n            f.write(f\"A{r}\\n\")\n        elif r < 0:\n            f.write(f\"neg{r}\\n\")\n        else:\n            f.write(\"zero\\n\")\n\n\ndef report(path, rows, mode):\n    if mode != \"skip\":\n        _report_1(path, mode, rows)\n    with open(path) as g:\n        seen = g.read()\n    return seen\n\n\nif __name__ == \"__main__\":\n    print(report)\n"
+ },
+ "move": {
+  "kind": "outline",
+  "path": "prog.py",
+  "unit": "report",
+  "lines": [
+   4,
+   11
+  ],
+  "helper": "_report_1",
+  "into": null,
+  "hosts": []
+ },
+ "ell": 2
+}
