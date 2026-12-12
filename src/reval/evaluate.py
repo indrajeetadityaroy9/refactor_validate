@@ -12,15 +12,13 @@ committed snapshot, "host" the refactoring, "audit" the regression test check, "
                 seconds its session waited to retry model calls ("backoff") and the hidden tests by outcome; for
                 ReVal's configurations the hidden tests of the session's snapshot ("b") and the seconds by item
                 ("work"); on Commit0 and SWE-EVO the official outcome ("official").
-  steps.jsonl   of ReVal's trajectories on SlopCodeBench (<run>/<problem>/s<seed>/reval/steps.jsonl): the cost before
-                and after each application of ReVal, which rows.jsonl does not carry.
+  steps.jsonl   of ReVal's trajectories on SlopCodeBench (<run>/<problem>/s<seed>/<configuration>/steps.jsonl): the
+                cost before and after each application of ReVal, which rows.jsonl does not carry.
   paired.jsonl  of the SlopCodeBench run (reval.benchmarks.scb.paired): ReVal applied once to each snapshot of a
                 baseline.
-The SlopCodeBench run is not scored yet: scb_rows makes its rows from the records of the checkpoint dirs, as scoring
-will.
 
-Table 1 (trajectory_table): the SlopCodeBench trajectories of the baselines and of ReVal after the unmodified agent,
-means over the checkpoints, and what ReVal did on those checkpoints (Applications).
+Table 1 (trajectory_table): the SlopCodeBench trajectories of the baselines and of ReVal's configurations, means over
+the checkpoints; and what ReVal did on the checkpoints of each of its configurations (reval_work).
 Table 2 (paired_table): per baseline, the snapshots before and after ReVal, and the totals (PairedTotals).
 Table 3 (library_table): Commit0 and SWE-EVO, each baseline and ReVal applied to its snapshot, means over tasks.
 """
@@ -38,15 +36,19 @@ from pathlib import Path
 import numpy as np
 
 from reval.baselines import BASELINES, REVAL
-from reval.benchmarks.scb import loop, runs
 from reval.config import last
-from reval.core import analyser
-from reval.harness import base
 
-TRAJECTORY = "reval"  # ReVal's configuration in Table 1: after the sessions of the unmodified agent
-# The suffix of a configuration in the names of the macros. ReVal's keeps the method's earlier name, which the paper's
-# sources still use.
-SUFFIX = {"just_solve": "JS", "anti_slop": "AS", "mitl_c": "MI", "monitor_cleanup": "MC", "reval": "Reval"}
+TRAJECTORY = "reval"  # ReVal after the sessions of the unmodified agent: the configuration the text reports on
+# The suffix of a configuration of Table 1 in the names of the macros
+SUFFIX = {
+    "just_solve": "JS",
+    "anti_slop": "AS",
+    "mitl_c": "MI",
+    "monitor_cleanup": "MC",
+    "reval": "Reval",
+    "reval_anti_slop": "RevalAS",
+    "reval_mitl_c": "RevalMI",
+}
 # Per table, the prefix of each column in the names of the macros -> its heading; the cells of a row follow this order
 TRAJECTORY_COLUMNS = {
     "E": "erosion",
@@ -80,8 +82,9 @@ class TrajectoryRow:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class Applications:
-    """What ReVal did on the checkpoints of Table 1. Seconds are per checkpoint; added is the refactoring plus the
-    regression test check. A checkpoint is changed when the cost after ReVal differs from the cost before."""
+    """What ReVal did on the checkpoints of the trajectories of one of its configurations in Table 1. Seconds are per
+    checkpoint; added is the refactoring plus the regression test check. A checkpoint is changed when the cost after
+    ReVal differs from the cost before."""
 
     checkpoints: int
     problems: int
@@ -171,49 +174,6 @@ def jsonl(f: Path) -> list[dict]:
     return [json.loads(line) for line in f.read_text().splitlines()]
 
 
-def measured(chain: list[Path], sessions: list[Path]) -> dict:
-    """What a row holds per checkpoint, for the committed checkpoint dirs `chain` and the dirs of their sessions."""
-    scores = [analyser.scores(analyser.program(runs.snapshot(c))) for c in chain]
-    usage = [base.usage(c) for c in sessions]
-    return {
-        "depth": len(chain),
-        "scb": [{"erosion": erosion, "verbosity": verbosity} for erosion, verbosity in scores],
-        "tokens": [loop.tokens(u) for u in usage],
-        "secs": [u["secs"] for u in usage],
-        "backoff": [base.backoff(c) for c in sessions],
-        "tests": [loop.tests(c) for c in chain],
-    }
-
-
-def scb_rows(run: Path) -> list[dict]:
-    """The rows of the SlopCodeBench run as scoring writes them (Loop.row), with the keys this module reads, from the
-    records of the checkpoint dirs: per problem, ReVal's trajectory (steps.jsonl) and each baseline's over the same
-    checkpoints. Erosion and verbosity are the analyser's (analyser.scores), which SlopCodeBench's records hold too.
-    The seconds of ReVal's row are those of the session, of the refactoring and of the regression test check.
-    Reading <run>/rows.jsonl replaces this function once the run is scored."""
-    rows = []
-    for record in sorted(run.glob(f"*/s*/{TRAJECTORY}/steps.jsonl")):
-        seed = record.parents[1]
-        trajectory = {"problem": seed.parent.name, "seed": int(seed.name.removeprefix("s"))}
-        done = last(record, operator.itemgetter("t"))
-        applied = [done[t] for t in sorted(done)]
-        sessions = [run / s["b"] for s in applied]
-        rows.append(
-            trajectory
-            | measured([run / s["run"] for s in applied], sessions)
-            | {
-                "arm": TRAJECTORY,
-                "secs": [sum(s["spent"]["secs"].values()) for s in applied],
-                "b": {"tests": [loop.tests(b) for b in sessions]},
-                "work": [{"spent": s["spent"]} for s in applied],
-            }
-        )
-        for baseline in BASELINES:
-            chain = [seed / baseline / f"checkpoint_{s['t']}" for s in applied]
-            rows.append(trajectory | measured(chain, chain) | {"arm": baseline})
-    return rows
-
-
 def slop(rows: list[dict], score: str) -> float:
     """The mean over the checkpoints of rows of a score of the analyser ("erosion", "verbosity")."""
     return float(np.mean([c[score] for r in rows for c in r["scb"]]))
@@ -258,12 +218,17 @@ def differing(r: dict) -> list[list]:
     return out
 
 
-def trajectory_table(rows: list[dict], run: Path) -> tuple[list[TrajectoryRow], Applications]:
-    """Table 1 from the rows of the SlopCodeBench run, and what ReVal did on its checkpoints (from the rows of
-    ReVal's trajectories and their steps.jsonl under run). Every trajectory of a scored run is complete, so the
+def trajectories(rows: list[dict]) -> dict[str, list[dict]]:
+    """The rows of the SlopCodeBench run by configuration, the baselines first. A configuration without a trajectory
+    in the run (ReVal after the monitor) is absent."""
+    by = {a: [r for r in rows if r["arm"] == a] for a in (*BASELINES, *REVAL)}
+    return {a: mine for a, mine in by.items() if mine}
+
+
+def trajectory_table(by: dict[str, list[dict]]) -> list[TrajectoryRow]:
+    """Table 1 from the rows of each configuration. Every trajectory of a scored run is complete, so the
     configurations are compared on the same checkpoints."""
-    by = {a: [r for r in rows if r["arm"] == a] for a in (*BASELINES, TRAJECTORY)}
-    table = [
+    return [
         TrajectoryRow(
             configuration=a,
             erosion=slop(mine, "erosion"),
@@ -276,14 +241,18 @@ def trajectory_table(rows: list[dict], run: Path) -> tuple[list[TrajectoryRow], 
         )
         for a, mine in by.items()
     ]
-    ours = by[TRAJECTORY]
+
+
+def reval_work(ours: list[dict], run: Path) -> Applications:
+    """What ReVal did on the checkpoints of the trajectories of one of its configurations, from their rows and their
+    steps.jsonl under run."""
     applied = [s for r in ours for s in steps(run, r)]
     seconds = [s["spent"]["secs"] for s in applied]
     added = [s["host"] + s["audit"] for s in seconds]
     scb = [c for r in ours for c in r["scb"]]
     changed = [c for c, s in zip(scb, applied, strict=True) if s["before"] != s["after"]]
     differ = {(problem, t) for r in ours for problem, t, *_ in differing(r)}
-    return table, Applications(
+    return Applications(
         checkpoints=len(applied),
         problems=len({r["problem"] for r in ours}),
         refactoring_median=float(np.median([s["host"] for s in seconds])),
@@ -413,7 +382,7 @@ def library_suffix(configuration: str) -> str:
 
 def macros(
     trajectory: list[TrajectoryRow],
-    applications: Applications,
+    applications: dict[str, Applications],
     paired: list[PairedRow],
     totals: PairedTotals,
     libraries: list[tuple[Library, list[LibraryRow]]],
@@ -421,9 +390,11 @@ def macros(
     """The macros of the paper, name -> value: the cells of the three tables and the quantities its text derives from
     them. The assertions are the comparisons the text states in words; a run that contradicts one raises here."""
     by = {row.configuration: row for row in trajectory}
-    agent, prompt, feedback, monitor, ours = (
-        by[a] for a in ("just_solve", "anti_slop", "mitl_c", "monitor_cleanup", TRAJECTORY)
+    agent, prompt, feedback, monitor, ours, after_prompt, after_feedback = (
+        by[a]
+        for a in ("just_solve", "anti_slop", "mitl_c", "monitor_cleanup", TRAJECTORY, "reval_anti_slop", "reval_mitl_c")
     )
+    work = applications[TRAJECTORY]
     # RQ1: ReVal is lower than the prompt and the monitor on both metrics; complexity feedback is the lowest
     assert ours.erosion < min(prompt.erosion, monitor.erosion)
     assert ours.verbosity < min(prompt.verbosity, monitor.verbosity)
@@ -440,21 +411,29 @@ def macros(
         """The seconds by which a session of the row's configuration is longer than one of the unmodified agent."""
         return row.seconds - agent.seconds
 
-    total = longer(ours) + applications.added_mean
-    assert applications.added_mean < min(longer(prompt), longer(feedback), longer(monitor))
+    total = longer(ours) + work.added_mean
+    assert work.added_mean < min(longer(prompt), longer(feedback), longer(monitor))
     assert longer(prompt) < total < min(longer(feedback), longer(monitor))
     # RQ4: ReVal's pass rate is the highest of the four approaches
     assert ours.passed > max(prompt.passed, feedback.passed) and ours.passed >= monitor.passed
+    # ReVal after an existing solution. After complexity feedback: the lowest erosion and verbosity of all
+    # configurations, more hidden tests passed and fewer tokens than complexity feedback alone. After the prompt:
+    # lower erosion and verbosity and fewer tokens than the prompt alone
+    assert after_feedback.erosion == min(row.erosion for row in trajectory)
+    assert after_feedback.verbosity == min(row.verbosity for row in trajectory)
+    assert after_feedback.passed > feedback.passed and after_feedback.tokens < feedback.tokens
+    assert after_prompt.erosion < prompt.erosion and after_prompt.verbosity < prompt.verbosity
+    assert after_prompt.tokens < prompt.tokens
 
-    m = {"TrajN": str(applications.checkpoints), "TrajProblems": str(applications.problems)}
+    m = {"TrajN": str(work.checkpoints), "TrajProblems": str(work.problems)}
     for row in trajectory:
         for prefix, cell in zip(TRAJECTORY_COLUMNS, trajectory_cells(row), strict=True):
             m[prefix + SUFFIX[row.configuration]] = cell
     m |= {
-        "AddedMed": f"{applications.added_median:.0f}",
-        "AddedMean": f"{applications.added_mean:.0f}",
-        "HostMed": f"{applications.refactoring_median:.0f}",
-        "AuditMed": f"{applications.check_median:.0f}",
+        "AddedMed": f"{work.added_median:.0f}",
+        "AddedMean": f"{work.added_mean:.0f}",
+        "HostMed": f"{work.refactoring_median:.0f}",
+        "AuditMed": f"{work.check_median:.0f}",
         "ERedPct": below(ours.erosion, agent.erosion),
         "VRedPct": below(ours.verbosity, agent.verbosity),
         "ERedAS": below(prompt.erosion, agent.erosion),
@@ -465,16 +444,18 @@ def macros(
         "TokRevalVsMC": below(ours.tokens, monitor.tokens),
         "PassDropMI": f"{100 * (agent.passed - feedback.passed):.1f}",
         "PassDropReval": f"{100 * (agent.passed - ours.passed):.1f}",
-        "TrajCommitted": str(applications.changed),
-        "TrajKept": str(applications.checkpoints - applications.changed),
-        "ERevalApplied": f"{applications.erosion_changed:.3f}",
-        "VRevalApplied": f"{applications.verbosity_changed:.3f}",
-        "TrajSameHidden": str(applications.same_tests),
-        "TrajDiffHidden": str(applications.checkpoints - applications.same_tests),
-        "ExcessBefore": f"{applications.excess_before:,}",
-        "ExcessAfter": f"{applications.excess_after:,}",
+        "TrajCommitted": str(work.changed),
+        "TrajKept": str(work.checkpoints - work.changed),
+        "ERevalApplied": f"{work.erosion_changed:.3f}",
+        "VRevalApplied": f"{work.verbosity_changed:.3f}",
+        "TrajSameHidden": str(work.same_tests),
+        "TrajDiffHidden": str(work.checkpoints - work.same_tests),
+        "ExcessBefore": f"{work.excess_before:,}",
+        "ExcessAfter": f"{work.excess_after:,}",
         "SecTotalOverReval": f"{total:.0f}",
     }
+    for row in (after_prompt, after_feedback):
+        m[f"AddedMed{SUFFIX[row.configuration]}"] = f"{applications[row.configuration].added_median:.0f}"
     for row in (prompt, feedback, monitor, ours):
         m[f"TokOver{SUFFIX[row.configuration]}"] = above(row.tokens, agent.tokens)
         m[f"SecOver{SUFFIX[row.configuration]}"] = f"{longer(row):.0f}"
@@ -482,10 +463,10 @@ def macros(
     for row in paired:
         for prefix, cell in zip(PAIRED_COLUMNS, paired_cells(row), strict=True):
             m[prefix + SUFFIX[row.baseline]] = cell
-    after_feedback = next(row for row in paired if row.baseline == "mitl_c")
+    paired_feedback = next(row for row in paired if row.baseline == "mitl_c")
     m |= {
         "PairRows": str(totals.snapshots),
-        "PairVRedMI": below(after_feedback.verbosity_after, after_feedback.verbosity_before),
+        "PairVRedMI": below(paired_feedback.verbosity_after, paired_feedback.verbosity_before),
         "PairWithE": str(totals.with_erosion),
         "PairImprovedE": str(totals.erosion_lower),
         "PairImprovedV": str(totals.verbosity_lower),
@@ -520,17 +501,27 @@ def markdown(head: list[str], body: list[list[str]]) -> str:
 
 def tables(
     trajectory: list[TrajectoryRow],
+    applications: dict[str, Applications],
     paired: list[PairedRow],
     libraries: list[tuple[Library, list[LibraryRow]]],
     m: dict[str, str],
 ) -> str:
-    """The three tables as Markdown, with the cells of the macros, and every macro with its value."""
+    """The three tables as Markdown, with the cells of the macros; what ReVal did on the checkpoints of its
+    trajectories; and every macro with its value."""
     return "".join(
         [
             "# SlopCodeBench trajectories (means over checkpoints)\n\n",
             markdown(
                 ["configuration", *TRAJECTORY_COLUMNS.values()],
                 [[row.configuration, *trajectory_cells(row)] for row in trajectory],
+            ),
+            "# ReVal on the checkpoints of its SlopCodeBench trajectories\n\n",
+            markdown(
+                ["configuration", *(f.name for f in dataclasses.fields(Applications))],
+                [
+                    [a, *(f"{v:.3f}" if isinstance(v, float) else str(v) for v in dataclasses.astuple(work))]
+                    for a, work in applications.items()
+                ],
             ),
             "# Paired analysis on SlopCodeBench (ReVal applied once to each snapshot of a baseline)\n\n",
             markdown(
@@ -558,7 +549,9 @@ if __name__ == "__main__":
     ap.add_argument("--out", type=Path, required=True, help="the LaTeX macros (numbers.tex)")
     ap.add_argument("--tables", type=Path, required=True, help="the tables as Markdown")
     a = ap.parse_args()
-    trajectory, applications = trajectory_table(scb_rows(a.scb), a.scb)
+    by = trajectories(jsonl(a.scb / "rows.jsonl"))
+    trajectory = trajectory_table(by)
+    applications = {c: reval_work(mine, a.scb) for c, mine in by.items() if c in REVAL}
     paired, totals = paired_table(jsonl(a.scb / "paired.jsonl"))
     libraries = [
         (library, library_table(jsonl(run / "rows.jsonl"), library))
@@ -566,4 +559,4 @@ if __name__ == "__main__":
     ]
     m = macros(trajectory, applications, paired, totals, libraries)
     a.out.write_text(latex(m))
-    a.tables.write_text(tables(trajectory, paired, libraries, m))
+    a.tables.write_text(tables(trajectory, applications, paired, libraries, m))
